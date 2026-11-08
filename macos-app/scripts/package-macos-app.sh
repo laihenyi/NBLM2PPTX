@@ -25,7 +25,10 @@ PKG="$DIST/$APP_NAME.pkg"
 DEFAULT_IDENTITY="59AB8A1C4CFF401054F0D3CE0287208BB0032156"
 APPSTORE_APP_IDENTITY="${APPSTORE_APP_IDENTITY:-3rd Party Mac Developer Application: Henyi Lai (S6EDV86VSB)}"
 APPSTORE_INSTALLER_IDENTITY="${APPSTORE_INSTALLER_IDENTITY:-3rd Party Mac Developer Installer: Henyi Lai (S6EDV86VSB)}"
-SANDBOX_TEST_IDENTITY="${SANDBOX_TEST_IDENTITY:-Apple Development: Henyi Lai (SESYZEB89N)}"
+# 以 ASC API 建立的 Apple Development 憑證（U3LN3WSS86，2027-11-08 到期）；API 建立的憑證
+# CN 固定是「Apple Development: Created via API (<KEY_ID>)」，不是使用者名稱。
+# 舊的「Apple Development: Henyi Lai (SESYZEB89N)」2026-12-08 到期，屆時不再可用。
+SANDBOX_TEST_IDENTITY="${SANDBOX_TEST_IDENTITY:-Apple Development: Created via API (7AXGRN3B24)}"
 APPSTORE_ENTITLEMENTS="$ROOT/macos/n2p-appstore.entitlements"
 APPSTORE_PROFILE="$ROOT/macos/n2p-appstore.provisionprofile"
 
