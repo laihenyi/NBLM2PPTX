@@ -19,7 +19,10 @@ BUNDLE_ID="com.yikai.nblm2pptx"
 DIST="$ROOT/dist"
 APP="$DIST/$APP_NAME.app"
 PKG="$DIST/$APP_NAME.pkg"
-DEFAULT_IDENTITY="Developer ID Application: Henyi Lai (S6EDV86VSB)"
+# 以 SHA-1 指定身分，不用名字：鑰匙圈可能同時有舊 Sub-CA（2027-02-01 後失效）與 G2
+# 兩張同名的 Developer ID 憑證，用名字時 codesign 可能選到即將失效的那張。
+# Apple Development 仍用名字：換發時 SHA-1 會變，名字才穩定。
+DEFAULT_IDENTITY="59AB8A1C4CFF401054F0D3CE0287208BB0032156"
 APPSTORE_APP_IDENTITY="${APPSTORE_APP_IDENTITY:-3rd Party Mac Developer Application: Henyi Lai (S6EDV86VSB)}"
 APPSTORE_INSTALLER_IDENTITY="${APPSTORE_INSTALLER_IDENTITY:-3rd Party Mac Developer Installer: Henyi Lai (S6EDV86VSB)}"
 SANDBOX_TEST_IDENTITY="${SANDBOX_TEST_IDENTITY:-Apple Development: Henyi Lai (SESYZEB89N)}"
