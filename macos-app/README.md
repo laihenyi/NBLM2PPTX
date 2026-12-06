@@ -1,11 +1,12 @@
-# NBLM2PPTX for macOS
+# NBLM2PPTX（macOS & Windows 原生桌面版）
 
-在 Mac 本機把 NotebookLM 匯出的 PDF 轉成可編輯的 PowerPoint。Rust 撰寫，不需要 API key，檔案不上傳。
+在本機把 NotebookLM 匯出的 PDF 轉成可深度編輯的 PowerPoint。Rust 撰寫，預設不需要 API key，檔案不上傳。
 
 - PDF 點陣化：`n2p-pdf`（hayro，純 Rust）
-- OCR：`n2p-vision`（macOS 內建 Vision，裝置端）
-- 去字與去水印：`n2p-image`（只修補文字筆畫，有紋理的背景交給 LaMa 在 GPU 上重建）
-- PPTX：`n2p-ooxml`（自建 OPC + OOXML 寫入器）、`n2p-build` 直接產生整份簡報
+- 離線 OCR：`n2p-vision`（macOS 內建 Vision；Windows 內建 `Windows.Media.Ocr`；雙平台皆支援直排中文回退偵測）
+- 去字、去水印與物件分析：`n2p-image`（筆畫級遮罩、多色與螢光筆偵測、LaMa 紋理重建、框線卡片與表格偵測、MobileSAM 框提示 + 1px 全解析度貼邊收斂、vtracer SVG 向量化）
+- PPTX：`n2p-ooxml`（自建 OPC + OOXML 寫入器：富文本、`eaVert` 直排、`AutoShape`、`GroupShape`、`TableShape`、`svgBlip`）、`n2p-build` 直接產生整份簡報
+- 選配雲端極致模式：`n2p-cloud`（BYOK Gemini 語意校對與生成式修補；僅獨立版與 CLI 啟用，`--features appstore` 完全編譯移除）
 - 介面：`n2p-gui`（egui）＋ `n2p-cli`（clap）
 
 部分影像處理與 PDF 模組移植自 [NotebookLM2PPT](https://github.com/elliottzheng/NotebookLM2PPT)（MIT），
@@ -60,7 +61,22 @@ GUI 的預設等於 `--high-res-background`（可在「進階設定」關閉）�
 - 產物：`dist/NBLM2PPTX.app`（bundle id `com.yikai.nblm2pptx`；0.1.1 以前是 NotebookLM2PPT.app／
   `com.yikai.notebooklm2ppt`），只含圖形介面，不含 `n2p` 命令列。
 - Mac App Store 版（cargo feature `appstore`）開啟 App Sandbox（`macos/n2p-appstore.entitlements`）：
-  輸出只能存到使用者在面板選的資料夾（第一次按「開始轉換」時會詢問）；啟動時忽略所有 `N2P_*` 開發用環境變數。
+  輸出只能存到使用者在面板選的資料夾（第一次按「開始轉換」時會詢問）；啟動時忽略所有 `N2P_*` 開發用環境變數，並完全停用雲端極致模式 UI 與連線。
+
+### 打包成 Windows x64 發行版
+
+```bash
+# macOS 交叉編譯前置（一次性）
+rustup target add x86_64-pc-windows-msvc
+brew install llvm lld
+cargo install --locked cargo-xwin
+
+# 編譯並打包 dist/NBLM2PPTX-windows-x64.zip（含 NBLM2PPTX.exe + n2p.exe）
+./scripts/package-windows.sh
+```
+
+- 文字辨識使用 Windows 10/11 內建 `Windows.Media.Ocr`（超過 `MaxImageDimension` 時自動等比例縮放辨識並映射回原座標），預設模型快取位於 `%LOCALAPPDATA%\n2p`。
+- 在 Windows 原生環境可直接 `cargo build --release -p n2p-gui -p n2p-cli`。
 - 圖示原稿是 `macos/AppIcon.svg`，改完執行 `./scripts/make-icon.sh` 重新產生 `AppIcon.icns`。
 - 執行檔 strip 後約 29 MB，zip 約 12 MB；ONNX Runtime 已靜態連結，只依賴 macOS 內建框架。
 - 模型（約 253 MB）不包進 app：第一次開啟時介面最上方會出現「首次使用：下載模型」，
@@ -88,6 +104,10 @@ n2p convert deck.pdf --pages 1-3 --method onion --work-dir ./work
 
 # 讓 PowerPoint 自動縮字，並保留高解析度背景
 n2p convert deck.pdf --autofit --high-res-background
+
+# 選配：自備 Gemini API Key 啟用雲端極致模式（語意精修／生成式背景修補）
+GEMINI_API_KEY="your-key" n2p convert deck.pdf --cloud-refine --high-res-background
+GEMINI_API_KEY="your-key" n2p convert deck.pdf --cloud-refine --cloud-inpaint --high-res-background
 ```
 
 ### 診斷
@@ -259,11 +279,10 @@ SAM 模型（MIT，約 43 MiB）同樣由 `n2p models fetch` 下載。沒有模�
 ## 已知限制
 
 1. **Vision 不給語意標籤。** 所有文字都建成內文框，不會自動判定「這是標題」。需要 `paragraph_title`
-   這類語意時請走 `--layout mineru`。
-2. **Vision 不做圖片區塊偵測。** 預設圖片留在背景圖上不被擦除（文字變文字框、其餘留背景）。
-   需要可移動的物件時用 `--extract-objects`。
+   這類語意時請走 `--layout mineru` 或選配 `--cloud-refine`。
+2. **預設圖片留在背景圖上。** 需要將圖示、插圖分離為可移動圖片或 SVG 向量時，請選擇物件版（`--extract-objects`）。
 3. **去水印只對 NotebookLM 的固定位置有效。** 這是刻意保留的耦合，改成自動偵測會讓位置跑掉。
-4. **非 macOS 平台可編譯但沒有 OCR。** `--layout auto` 會退回 `image`。
+4. **Linux 平台可編譯但無內建離線 OCR。** `--layout auto` 會退回 `image`（macOS 使用 Vision，Windows 使用 `Windows.Media.Ocr`）。
 
 ## 目錄
 
@@ -271,17 +290,18 @@ SAM 模型（MIT，約 43 MiB）同樣由 `n2p models fetch` 下載。沒有模�
 crates/
 ├── n2p-core/       RgbImage、BBox、IOU
 ├── n2p-pdf/        PDF → PNG（hayro）、頁數與頁面尺寸
-├── n2p-image/      去水印、寬屏化、文字遮罩、LaMa 去字修補、SAM 物件切出
-├── n2p-layout/     中立版面模型 + LayoutProvider trait
+├── n2p-image/      去水印、寬屏化、文字遮罩、卡片/表格偵測、LaMa、SAM 物件切出與 1px 貼邊、SVG 向量化
+├── n2p-layout/     中立版面模型 + LayoutProvider trait（支援直排、富文本與原生形狀/表格）
 ├── n2p-mineru/     MinerU / Paddle JSON 解析
-├── n2p-vision/     macOS Vision OCR
-├── n2p-ooxml/      OPC / XML DOM / p:sp / p:pic / p:bg / merge / props
+├── n2p-vision/     macOS Vision OCR 與 Windows.Media.Ocr + 直排 CJK 回退偵測
+├── n2p-cloud/      選配 BYOK Gemini 雲端語意精修與生成式背景修補（App Store 版停用）
+├── n2p-ooxml/      OPC / XML DOM / p:sp / p:pic / p:bg / Group / Table / svgBlip / merge
 ├── n2p-build/      版面 + 影像 → PPTX（內嵌空白範本）
 ├── n2p-pipeline/   流程編排
 ├── n2p-cli/        n2p 命令
-└── n2p-gui/        圖形介面（App 本體）
+└── n2p-gui/        跨平台圖形介面（App 本體）
 macos/              Info.plist、圖示、App Store 權限
-scripts/            打包、公證、圖示
+scripts/            macOS / Windows 打包、公證、圖示
 vendor/winit/       移除私有 API 的 winit
 xtask/              PowerPoint 相容性與視覺回歸工具
 ```

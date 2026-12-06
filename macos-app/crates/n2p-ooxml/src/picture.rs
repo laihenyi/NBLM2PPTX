@@ -17,6 +17,8 @@ pub struct Picture {
     pub rect: Rect,
     /// 是否關閉外框線（對應 `Line.FillType = none`）。
     pub no_line: bool,
+    /// 選填的向量 SVG 關聯 id（透過 `<asvg:svgBlip>` 內嵌，PNG 作為降級預覽）。
+    pub svg_embed_rid: Option<String>,
 }
 
 impl Picture {
@@ -26,7 +28,13 @@ impl Picture {
             embed_rid: embed_rid.into(),
             rect,
             no_line: true,
+            svg_embed_rid: None,
         }
+    }
+
+    pub fn svg_embed(mut self, rid: impl Into<String>) -> Self {
+        self.svg_embed_rid = Some(rid.into());
+        self
     }
 
     /// 產生 `<p:pic>`。
@@ -52,6 +60,24 @@ impl Picture {
             sp_pr = sp_pr.child(Element::new("a:ln").child(Element::new("a:noFill")));
         }
 
+        let mut blip = Element::new("a:blip").attr("r:embed", self.embed_rid.as_str());
+        if let Some(svg_rid) = &self.svg_embed_rid {
+            blip = blip.child(
+                Element::new("a:extLst").child(
+                    Element::new("a:ext")
+                        .attr("uri", "{96DAC541-7B7A-43D3-8B79-37D633B846F1}")
+                        .child(
+                            Element::new("asvg:svgBlip")
+                                .attr(
+                                    "xmlns:asvg",
+                                    "http://schemas.microsoft.com/office/drawing/2016/SVG/main",
+                                )
+                                .attr("r:embed", svg_rid.as_str()),
+                        ),
+                ),
+            );
+        }
+
         Element::new("p:pic")
             .child(
                 Element::new("p:nvPicPr")
@@ -65,7 +91,7 @@ impl Picture {
             )
             .child(
                 Element::new("p:blipFill")
-                    .child(Element::new("a:blip").attr("r:embed", self.embed_rid.as_str()))
+                    .child(blip)
                     .child(Element::new("a:srcRect"))
                     .child(Element::new("a:stretch").child(Element::new("a:fillRect"))),
             )

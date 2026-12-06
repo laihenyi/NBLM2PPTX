@@ -123,6 +123,7 @@ fn parse_mineru_page(value: &Value) -> Result<LayoutPage> {
     Ok(LayoutPage {
         size_pt: (width, height),
         blocks,
+        ..Default::default()
     })
 }
 
@@ -168,12 +169,14 @@ fn parse_block(item: &Value) -> Result<Block> {
                             .get("image_path")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
+                        ..Default::default()
                     });
                 }
             }
             lines.push(Line {
                 spans,
                 bbox: line.get("bbox").and_then(|v| parse_bbox(v).ok()),
+                ..Default::default()
             });
         }
     }
@@ -194,6 +197,8 @@ fn parse_block(item: &Value) -> Result<Block> {
         bbox,
         text,
         lines,
+        direction: Default::default(),
+        font_hint: None,
     })
 }
 
@@ -221,6 +226,7 @@ fn parse_paddle_page(value: &Value) -> Result<LayoutPage> {
     Ok(LayoutPage {
         size_pt: (width, height),
         blocks,
+        ..Default::default()
     })
 }
 

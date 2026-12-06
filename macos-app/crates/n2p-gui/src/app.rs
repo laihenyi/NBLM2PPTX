@@ -7,7 +7,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, Color32, RichText};
 use n2p_image::models::{ModelFile, ModelState, Purpose};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSWorkspace;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSFileManager, NSString, NSURL};
 
 use crate::debug::DebugHooks;
@@ -76,6 +78,13 @@ impl App {
             debug,
         };
         app.refresh_models();
+        #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+        if let Some(saved_key) = n2p_cloud::load_saved_key()
+            && !saved_key.trim().is_empty()
+        {
+            app.settings.gemini_api_key = saved_key;
+            app.settings.remember_api_key = true;
+        }
         let preset = app.debug.take_preset();
         DebugHooks::apply_settings(&preset, &mut app.settings);
         model::add_pdfs(&mut app.pdfs, preset.pdfs);
@@ -498,6 +507,76 @@ impl App {
                                 .desired_width(160.0),
                         );
                     });
+                    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+                    {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("雲端極致模式（選配，自備 API Key）").strong());
+                        ui.checkbox(
+                            &mut self.settings.cloud_refine,
+                            "啟用 Gemini 雲端語意精修（校對錯字、補齊直書與表格）",
+                        );
+                        if self.settings.cloud_refine {
+                            ui.indent("cloud-options", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("API Key");
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.settings.gemini_api_key,
+                                        )
+                                        .password(true)
+                                        .hint_text("AIza...")
+                                        .desired_width(220.0),
+                                    );
+                                    if resp.changed()
+                                        && self.settings.remember_api_key
+                                        && !self.settings.gemini_api_key.trim().is_empty()
+                                    {
+                                        let _ = n2p_cloud::save_key(&self.settings.gemini_api_key);
+                                    }
+                                });
+                                let remember_resp = ui.checkbox(
+                                    &mut self.settings.remember_api_key,
+                                    "記住金鑰（僅存本機）",
+                                );
+                                if remember_resp.changed() {
+                                    if self.settings.remember_api_key {
+                                        if !self.settings.gemini_api_key.trim().is_empty()
+                                            && let Err(err) =
+                                                n2p_cloud::save_key(&self.settings.gemini_api_key)
+                                        {
+                                            self.message =
+                                                Some((ERROR, format!("儲存金鑰失敗：{err}")));
+                                        }
+                                    } else if let Err(err) = n2p_cloud::clear_saved_key() {
+                                        self.message =
+                                            Some((ERROR, format!("清除金鑰失敗：{err}")));
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("模型");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.settings.gemini_model)
+                                            .hint_text("gemini-2.5-flash")
+                                            .desired_width(180.0),
+                                    );
+                                });
+                                ui.checkbox(
+                                    &mut self.settings.cloud_inpaint,
+                                    "複雜背景使用 Gemini 局部無痕去字",
+                                );
+                                if self.settings.gemini_api_key.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "請輸入 Gemini API Key，否則無法開始雲端轉換。",
+                                        )
+                                        .color(WARN),
+                                    );
+                                }
+                            });
+                        } else {
+                            self.settings.cloud_inpaint = false;
+                        }
+                    }
                 });
                 ui.add_space(6.0);
                 ui.label(RichText::new("模型").strong());
@@ -588,7 +667,12 @@ impl App {
                             if ui.small_button("開啟").clicked() {
                                 open_file(&row.job.out);
                             }
-                            if ui.small_button("在 Finder 顯示").clicked() {
+                            let reveal_label = if cfg!(target_os = "windows") {
+                                "在檔案總管顯示"
+                            } else {
+                                "在 Finder 顯示"
+                            };
+                            if ui.small_button(reveal_label).clicked() {
                                 reveal_in_finder(&row.job.out);
                             }
                         }
@@ -640,7 +724,7 @@ impl App {
                 let label = format!("開始轉換（{count} 份）");
                 if ui
                     .add_enabled(
-                        count > 0 && !self.fetching,
+                        count > 0 && !self.fetching && !self.settings.cloud_missing_key(),
                         egui::Button::new(RichText::new(label).strong()),
                     )
                     .clicked()
@@ -686,7 +770,8 @@ fn pick_output_dir() -> Option<PathBuf> {
         .pick_folder()
 }
 
-/// Finder 顯示的資料夾名稱（例如「下載項目」），不露出含使用者名稱的完整路徑。
+/// 檔案總管／Finder 顯示的資料夾名稱（例如「下載項目」），不露出含使用者名稱的完整路徑。
+#[cfg(target_os = "macos")]
 fn display_name(path: &std::path::Path) -> String {
     let path = NSString::from_str(&path.to_string_lossy());
     NSFileManager::defaultManager()
@@ -694,12 +779,38 @@ fn display_name(path: &std::path::Path) -> String {
         .to_string()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn display_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(target_os = "macos")]
 fn open_file(path: &std::path::Path) {
     if let Some(url) = NSURL::from_file_path(path) {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }
 }
 
+#[cfg(target_os = "windows")]
+fn open_file(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn open_file(path: &std::path::Path) {
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+#[cfg(target_os = "macos")]
 fn reveal_in_finder(path: &std::path::Path) {
     if let Some(url) = NSURL::from_file_path(path) {
         NSWorkspace::sharedWorkspace()
@@ -707,14 +818,55 @@ fn reveal_in_finder(path: &std::path::Path) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn reveal_in_finder(path: &std::path::Path) {
+    let mut arg = std::ffi::OsString::from("/select,");
+    arg.push(path.as_os_str());
+    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn reveal_in_finder(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+    }
+}
+
 /// egui 內建字型沒有中文。依序找系統內建的中文字型，找到第一個就用。
 fn install_cjk_font(ctx: &egui::Context) {
-    const CANDIDATES: &[&str] = &[
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-    ];
-    let Some(data) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else {
+    let candidates: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        vec![
+            PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+            PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
+            PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        ]
+    } else if cfg!(target_os = "windows") {
+        let sys_fonts = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|r| PathBuf::from(r).join("Fonts"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+        let mut list = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let user_fonts = PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+            list.push(user_fonts.join("NotoSansTC-Regular.ttf"));
+            list.push(user_fonts.join("NotoSansTC-VariableFont_wght.ttf"));
+        }
+        list.push(sys_fonts.join("NotoSansTC-Regular.ttf"));
+        list.push(sys_fonts.join("msjh.ttc"));
+        list.push(sys_fonts.join("msyh.ttc"));
+        list.push(sys_fonts.join("yugothm.ttc"));
+        list.push(sys_fonts.join("arialuni.ttf"));
+        list
+    } else {
+        vec![
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+        ]
+    };
+    let Some(data) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
         return;
     };
     let mut fonts = egui::FontDefinitions::default();

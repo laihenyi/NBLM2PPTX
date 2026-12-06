@@ -54,6 +54,7 @@ pub mod background;
 pub mod deck;
 pub mod emu;
 pub mod error;
+pub mod group;
 pub mod merge;
 pub mod opc;
 pub mod picture;
@@ -61,13 +62,19 @@ pub mod pres;
 pub mod props;
 pub mod shape;
 pub mod slide;
+pub mod table;
 pub mod xml;
 
 pub use background::Background;
 pub use deck::Deck;
 pub use emu::{Rect, SlideSize, centipoint_from_pt, emu_from_pt, pt_from_emu};
 pub use error::{Error, Result};
+pub use group::{GroupMember, GroupShape};
 pub use merge::{AppendOutcome, MergeOptions, MergeReport};
 pub use opc::{Package, Relationship, Relationships};
 pub use picture::Picture;
-pub use shape::{Align, Anchor, AutoFit, NewlineMode, TextBox, Wrap};
+pub use shape::{
+    Align, Anchor, AutoFit, AutoShape, BulletSpec, NewlineMode, RichItem, RichParagraph, TextBox,
+    TextRun, Wrap,
+};
+pub use table::{TableCell, TableShape};

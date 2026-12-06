@@ -5,51 +5,54 @@
 [![GitHub forks](https://img.shields.io/github/forks/laihenyi/NBLM2PPTX)](https://github.com/laihenyi/NBLM2PPTX/network/members)
 [![GitHub issues](https://img.shields.io/github/issues/laihenyi/NBLM2PPTX)](https://github.com/laihenyi/NBLM2PPTX/issues)
 
-Convierte PDFs exportados de NotebookLM en presentaciones PPTX con **imágenes de fondo y capas de texto editables separadas**.
+Convierte PDFs exportados de NotebookLM en presentaciones PPTX con **fondos limpios, formas/tablas nativas editables y capas de texto enriquecido**.
 
-> ✨ **Actualización (2026-10-21)**: NBLM2PPTX for macOS v0.1.1: convierte PDF en PPTX editable en tu Mac, sin clave de API y notarizada por Apple. Consulta «App nativa para macOS» más abajo.
+> ✨ **Actualización (2026-12-07)**: **NBLM2PPTX v0.2.0** — texto enriquecido (colores, resaltado, negrita, CJK vertical), tarjetas y tablas nativas de PowerPoint, extracción de objetos con ajuste de borde de 1px + SVG vectorial, y nueva **versión nativa para Windows x64**.
 
 [English](README.md) | [繁體中文](README-zh-TW.md) | [简体中文](README-zh-CN.md) | [日本語](README-ja.md) | [Français](README-fr.md)
 
-## App nativa para macOS (sin conexión, Rust)
+## Aplicación nativa de escritorio (macOS y Windows, sin conexión, Rust)
 
-**NBLM2PPTX for macOS** es una app nativa que se ejecuta por completo en tu Mac: sin clave de API y sin subir ningún archivo. Código fuente: [`macos-app/`](macos-app/).
+**NBLM2PPTX** se ejecuta de forma local en tu equipo: sin clave de API por defecto y sin subir archivos. Código fuente: [`macos-app/`](macos-app/).
 
-- **Descarga**: [página de la versión](https://github.com/laihenyi/NBLM2PPTX/releases/tag/n2p-rs-v0.1.1) (`NotebookLM2PPT-notarized.zip`)
-- **OCR**: Vision integrado en macOS (en el dispositivo)
-- **Eliminación de texto**: borra solo los trazos del texto; los fondos con textura se reconstruyen con LaMa en la GPU (CoreML)
-- **Extracción de objetos (experimental)**: iconos e ilustraciones pasan a ser imágenes movibles (MobileSAM)
-- **App**: interfaz de arrastrar y soltar, firmada con Developer ID y notarizada por Apple; los modelos (~253 MB) se descargan en el primer uso
-- **Requisitos**: Apple Silicon; macOS 12 o posterior para la inferencia en GPU
+- **Descarga (v0.2.0)**:
+  - **macOS**: [Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) o [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-notarized.zip`, firmada y notarizada por Apple)
+  - **Windows (x64)**: [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-windows-x64.zip`, con GUI `NBLM2PPTX.exe` y CLI `n2p.exe`)
+- **OCR local**: Apple Vision en macOS y `Windows.Media.Ocr` en Windows
+- **Texto enriquecido, tarjetas y tablas nativas**: conserva colores, resaltados, negrita, viñetas y texto vertical, y convierte tarjetas con borde y tablas en formas/tablas nativas de PowerPoint
+- **Extracción de objetos de precisión**: propuestas de primer plano + MobileSAM + ajuste de 1px, con incrustación dual SVG + PNG para iconos planos
+- **Modo Nube opcional (BYOK, solo versión independiente/CLI)**: 100% sin conexión por defecto; opcionalmente añade tu propia clave API de Gemini en Ajustes avanzados (excluido en la edición Mac App Store)
+- **Requisitos**: macOS 12+ (Apple Silicon) o Windows 10 (1803+) / Windows 11 (64 bits); los modelos locales (~253 MB) se descargan en el primer inicio
 
-Compilación, uso por línea de comandos y notas de diseño: [`macos-app/README.md`](macos-app/README.md). Licencias de terceros: [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md).
+Compilación y uso por CLI: [`macos-app/README.md`](macos-app/README.md). Licencias de terceros: [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md).
 
 ### Antes y después (versión estándar)
 
-| Original (PDF de NotebookLM) | Resultado (PPTX editable, app para macOS) |
+| Original (PDF de NotebookLM) | Resultado (PPTX editable) |
 |:---:|:---:|
 | <img src="assets/demo-after.png" width="400"> | <img src="assets/demo-native-v0.1.1-alpha6.jpg" width="400"> |
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
-> El texto se convierte en cuadros de texto editables; las ilustraciones quedan en el fondo y se elimina la marca de agua de NotebookLM (resultado renderizado con LibreOffice).
-> Limitaciones actuales visibles aquí: no se conservan los colores de resaltado, a veces se pierde la negrita y el OCR puede leer mal algunos caracteres.
+> El texto se vuelve editable y se elimina la marca de agua de NotebookLM (vista previa de v0.1.1; v0.2.0 añade resaltados, negrita, CJK vertical y tarjetas/tablas nativas).
+
+### v0.2.0 (2026-12-07)
+
+- **Nueva versión nativa para Windows x64** (`NBLM2PPTX.exe` + `n2p.exe`, OCR sin conexión `Windows.Media.Ocr`)
+- **Texto enriquecido y tarjetas/tablas nativas** de PowerPoint
+- **Extracción de objetos con ajuste de 1px y SVG vectorial**
+- **Modo Nube BYOK opcional** (solo descarga independiente/CLI)
 
 ### v0.1.1 (2026-10-21)
 
-- **Versión con objetos unas 2 veces más rápida y pico de memoria de ~6 GB a ~1,9 GB**: SAM ahora se ejecuta solo en la CPU (presentación de 11 páginas: 47–86 s, antes 103–183 s)
-- El texto de varias líneas se alinea a la izquierda cuando así está en el original (antes siempre se centraba)
-- Dilatación de máscaras más rápida en la extracción de objetos
-- Interfaz: la sección de modelos indica si la versión GPU de LaMa está lista
-- Herramientas de desarrollo: la comprobación de compatibilidad con PowerPoint solo lee y cierra la presentación que abrió ella misma
+- Versión con objetos ~2× más rápida y pico de memoria reducido de ~6 GB a ~1,9 GB
 
 ### v0.1.0 (2026-10-21)
 
-- Primera versión: app de arrastrar y soltar, firmada y notarizada
-- Velocidad (Apple Silicon, presentación de 11 páginas): versión estándar 29–45 s (~1,1–1,4 GB), versión con objetos 103–183 s (~6 GB)
+- Primera versión nativa para macOS, firmada y notarizada
 
 ## Versión web asistida por Gemini (ya no se actualiza)
 
-La versión web anterior asistida por Gemini (`index.html` y sus versiones por idioma, y el proyecto del video de demostración) está archivada en [`legacy-web/`](legacy-web/). **Ya no se actualiza**; los desarrolladores que la necesiten pueden tomarla de allí. Documentación: [`legacy-web/README-es.md`](legacy-web/README-es.md).
+Archivada en [`legacy-web/`](legacy-web/). Documentación: [`legacy-web/README-es.md`](legacy-web/README-es.md).
 
 ## Licencia
 

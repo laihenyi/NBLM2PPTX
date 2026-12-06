@@ -6,9 +6,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["cloud"]
+cloud = ["dep:n2p-cloud"]
+
 [dependencies]
 thiserror.workspace = true
 n2p-build = { path = "../n2p-build" }
+n2p-cloud = { path = "../n2p-cloud", optional = true }
 n2p-core = { path = "../n2p-core" }
 n2p-image = { path = "../n2p-image" }
 n2p-layout = { path = "../n2p-layout" }

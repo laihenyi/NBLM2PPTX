@@ -8,13 +8,28 @@ rust-version.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSError", "NSValue", "NSObject"] }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSData", "NSDictionary", "NSString", "NSError", "NSValue", "NSObject", "NSRange"] }
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-vision = { workspace = true, features = ["VNRecognizeTextRequest", "VNRequestHandler", "VNObservation"] }
 block2.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+] }
+
 [dependencies]
 thiserror.workspace = true
 n2p-core = { path = "../n2p-core" }
 n2p-layout = { path = "../n2p-layout" }
+
+[dev-dependencies]
+image.workspace = true

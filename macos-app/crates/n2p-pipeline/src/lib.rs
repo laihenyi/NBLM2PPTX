@@ -9,6 +9,9 @@
 //!
 //! 每一步的產物都留在工作目錄，方便中斷後重跑與除錯（與 Python 版一致）。
 
+#[cfg(feature = "cloud")]
+mod cloud_bridge;
+
 use std::path::{Path, PathBuf};
 
 use n2p_build::{BuildOptions, PageInput};
@@ -78,12 +81,15 @@ pub struct ConvertOptions {
     pub pages: Option<Vec<usize>>,
     /// 中間產物目錄；`None` 表示不落檔。
     pub work_dir: Option<PathBuf>,
+    /// 選配 Gemini 雲端語意精修與生成式背景修補設定（僅啟用 `cloud` feature 時可用）。
+    #[cfg(feature = "cloud")]
+    pub cloud: Option<n2p_cloud::CloudConfig>,
 }
 
 impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
-            dpi: 150.0,
+            dpi: 225.0,
             inpaint: true,
             inpaint_method: InpaintMethod::default(),
             widescreen: false,
@@ -91,6 +97,8 @@ impl Default for ConvertOptions {
             build: BuildOptions::default(),
             pages: None,
             work_dir: None,
+            #[cfg(feature = "cloud")]
+            cloud: None,
         }
     }
 }
@@ -187,7 +195,7 @@ pub fn convert_with_progress(
         let size_pt = doc.page_size_pt(index)?;
 
         if options.inpaint {
-            match n2p_image::inpaint_watermark(&image, options.inpaint_method) {
+            match n2p_image::inpaint_watermark_smart(&image, options.inpaint_method) {
                 Ok(cleaned) => {
                     image = cleaned;
                     watermarks_removed += 1;
@@ -227,17 +235,16 @@ pub fn convert_with_progress(
         .collect();
 
     let total_pages = inputs.len();
-    let (deck, report) =
-        n2p_build::build_deck_with_progress(&inputs, &options.build, &mut |page| {
-            progress(Progress::Build {
-                page,
-                total: total_pages,
-            })
+    let (deck, report) = build_with_optional_cloud(options, &inputs, &mut |page| {
+        progress(Progress::Build {
+            page,
+            total: total_pages,
         })
-        .map_err(|e| match e {
-            n2p_build::Error::Cancelled => Error::Cancelled,
-            other => Error::Build(other),
-        })?;
+    })
+    .map_err(|e| match e {
+        n2p_build::Error::Cancelled => Error::Cancelled,
+        other => Error::Build(other),
+    })?;
     if !progress(Progress::Save) {
         return Err(Error::Cancelled);
     }
@@ -329,6 +336,7 @@ fn resolve_layout(
                 .map(|size| LayoutPage {
                     size_pt: *size,
                     blocks: Vec::new(),
+                    ..Default::default()
                 })
                 .collect(),
         )),
@@ -336,6 +344,10 @@ fn resolve_layout(
         LayoutSource::Vision(config) => {
             let document = VisionDocument::from_images(images, page_sizes_pt, config)
                 .map_err(|e| Error::Layout(e.to_string()))?;
+            #[cfg(feature = "cloud")]
+            if let Some(cfg) = &options.cloud {
+                return refine_with_cloud(&document, images, page_sizes_pt, cfg);
+            }
             Ok(("vision".to_owned(), document.pages()?))
         }
 
@@ -367,8 +379,14 @@ fn resolve_layout(
         LayoutSource::Auto => {
             let vision = VisionConfig::default();
             match VisionDocument::from_images(images, page_sizes_pt, &vision) {
-                Ok(document) => Ok(("vision".to_owned(), document.pages()?)),
-                Err(_) => resolve_layout(
+                Ok(document) => {
+                    #[cfg(feature = "cloud")]
+                    if let Some(cfg) = &options.cloud {
+                        return refine_with_cloud(&document, images, page_sizes_pt, cfg);
+                    }
+                    Ok(("vision".to_owned(), document.pages()?))
+                }
+                Err(n2p_vision::Error::Unsupported) => resolve_layout(
                     &ConvertOptions {
                         layout: LayoutSource::None,
                         ..options.clone()
@@ -378,9 +396,57 @@ fn resolve_layout(
                     selected,
                     total,
                 ),
+                Err(err) => Err(Error::Layout(err.to_string())),
             }
         }
     }
+}
+
+#[cfg(feature = "cloud")]
+fn refine_with_cloud(
+    document: &VisionDocument,
+    images: &[RgbImage],
+    page_sizes_pt: &[(f64, f64)],
+    cfg: &n2p_cloud::CloudConfig,
+) -> Result<(String, Vec<LayoutPage>)> {
+    let mut pages = Vec::with_capacity(images.len());
+    for (idx, image) in images.iter().enumerate() {
+        let obs = document
+            .observations()
+            .get(idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let size_pt = page_sizes_pt
+            .get(idx)
+            .copied()
+            .unwrap_or((image.width as f64, image.height as f64));
+        let refinement = n2p_cloud::refine_page_with_gemini(image, obs, cfg)
+            .map_err(|e| Error::Layout(format!("第 {} 頁 Gemini 語意精修失敗：{e}", idx + 1)))?;
+        pages.push(cloud_bridge::cloud_refinement_to_layout_page(
+            &refinement,
+            obs,
+            size_pt,
+        ));
+    }
+    Ok(("vision+gemini".to_owned(), pages))
+}
+
+fn build_with_optional_cloud(
+    options: &ConvertOptions,
+    inputs: &[PageInput<'_>],
+    progress: &mut dyn FnMut(usize) -> bool,
+) -> n2p_build::Result<(n2p_ooxml::Deck, n2p_build::BuildReport)> {
+    #[cfg(feature = "cloud")]
+    if let Some(cfg) = options.cloud.as_ref().filter(|c| c.use_generative_inpaint) {
+        let mut hook = |image: &mut RgbImage, mask: &n2p_image::Mask| -> n2p_build::Result<()> {
+            let cleaned = n2p_cloud::inpaint_masked_regions_with_gemini(image, mask, cfg)
+                .map_err(|e| n2p_build::Error::Image(e.to_string()))?;
+            *image = cleaned;
+            Ok(())
+        };
+        return n2p_build::build_deck_with_hooks(inputs, &options.build, progress, Some(&mut hook));
+    }
+    n2p_build::build_deck_with_progress(inputs, &options.build, progress)
 }
 
 #[cfg(test)]

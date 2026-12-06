@@ -10,11 +10,20 @@ rust-version.workspace = true
 thiserror.workspace = true
 n2p-core = { path = "../n2p-core" }
 serde.workspace = true
+image.workspace = true
+vtracer.workspace = true
 # LaMa 推論用。`download-binaries` 會在編譯期抓官方預編譯的 ONNX Runtime
-# （各平台各一份，約 30–60 MB），執行期完全離線。`coreml` 讓 macOS 能把 LaMa 放到 GPU。
-ort = { version = "=2.0.0-rc.15", features = ["download-binaries", "coreml"] }
+# （各平台各一份，約 30–60 MB），執行期完全離線。
+# 各平台依 `ort-sys` 的預編譯矩陣對應 GPU 後端：macOS 用 CoreML、Windows 用 DirectML。
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries"] }
 # 讀寫 ONNX 模型（GPU 路徑要改寫模型圖）。版本須與 src/onnx_pb/onnx.rs 的產生器一致。
 protobuf = "=3.7.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries", "coreml"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["download-binaries", "directml"] }
 
 [dev-dependencies]
 serde_json.workspace = true

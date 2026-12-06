@@ -21,14 +21,15 @@
 //!   縮成 1376×768）再當背景，等於丟掉一半解析度。這裡預設維持原行為以求等價，
 //!   但可以用 [`BackgroundResolution::FullImage`] 保留完整解析度。
 
+mod elements;
 pub mod fonts;
 pub mod fontsize;
 
 use n2p_core::{BBox, RgbImage};
-use n2p_image::{Mask, edge_diversity};
-use n2p_layout::{Block, BlockKind, LayoutPage};
+use n2p_image::{ContainerBg, ContainerKind, Mask, edge_diversity};
+use n2p_layout::{Block, BlockKind, LayoutPage, TextDirection};
 use n2p_ooxml::merge;
-use n2p_ooxml::{Align, AutoFit, Deck, Package, Rect, SlideSize, TextBox};
+use n2p_ooxml::{Align, Anchor, AutoFit, Deck, Package, Rect, SlideSize, TextBox};
 
 /// 內嵌的空白簡報範本。
 ///
@@ -179,6 +180,13 @@ pub struct BuildOptions {
     pub text_autofit: bool,
     /// 把平坦底色背景上的獨立物件切成可移動的圖片（僅 `TextMode::Erase` 有效）。
     pub extract_objects: bool,
+    /// 在 `extract_objects` 開啟時，把扁平圖示與色塊物件向量化為 `<asvg:svgBlip>`。
+    pub vectorize_objects: bool,
+    /// 自動偵測並重建乾淨的原生 UI 卡片（`<p:grpSp>`，物件模式）與原生表格（`<a:tbl>`）。
+    pub extract_containers: bool,
+    /// `BackgroundResolution::FullImage` 下，若無損 PNG > 700KB 且 92% JPEG 小於 PNG 一半，
+    /// 改以 JPEG 內嵌背景圖，顯著縮小攝影類簡報體積。
+    pub smart_jpeg_background: bool,
 }
 
 impl Default for BuildOptions {
@@ -193,6 +201,9 @@ impl Default for BuildOptions {
             background_resolution: BackgroundResolution::PageSize,
             text_autofit: false,
             extract_objects: false,
+            vectorize_objects: true,
+            extract_containers: true,
+            smart_jpeg_background: true,
         }
     }
 }
@@ -228,6 +239,9 @@ impl Default for BuildReport {
     }
 }
 
+/// 自訂整頁複雜區域修補回呼（例如選配 Gemini 遮罩合成式生成修補）。
+pub type CustomInpaintHook<'a, 'b> = &'a mut (dyn FnMut(&mut RgbImage, &Mask) -> Result<()> + 'b);
+
 /// 依版面與影像產生整份簡報。
 pub fn build_deck(inputs: &[PageInput<'_>], options: &BuildOptions) -> Result<(Deck, BuildReport)> {
     build_deck_with_progress(inputs, options, &mut |_| true)
@@ -239,6 +253,16 @@ pub fn build_deck_with_progress(
     inputs: &[PageInput<'_>],
     options: &BuildOptions,
     progress: &mut dyn FnMut(usize) -> bool,
+) -> Result<(Deck, BuildReport)> {
+    build_deck_with_hooks(inputs, options, progress, None)
+}
+
+/// 同 [`build_deck_with_progress`]，另支援傳入自訂複雜背景修補回呼（如 Gemini 雲端修補）。
+pub fn build_deck_with_hooks(
+    inputs: &[PageInput<'_>],
+    options: &BuildOptions,
+    progress: &mut dyn FnMut(usize) -> bool,
+    mut custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
 ) -> Result<(Deck, BuildReport)> {
     if inputs.is_empty() {
         return Err(Error::NoPages);
@@ -294,6 +318,7 @@ pub fn build_deck_with_progress(
             options,
             east_asian.as_deref(),
             &latin,
+            custom_inpaint.as_deref_mut(),
         )?;
         report.pages.push(page_report);
     }
@@ -302,6 +327,7 @@ pub fn build_deck_with_progress(
     Ok((deck, report))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_page(
     deck: &mut Deck,
     index: usize,
@@ -310,6 +336,7 @@ fn build_page(
     options: &BuildOptions,
     east_asian_font: Option<&str>,
     latin_font: &str,
+    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
 ) -> Result<PageReport> {
     let layout = input.layout;
     let (slide_cx, slide_cy) = slide_size.emu();
@@ -320,87 +347,256 @@ fn build_page(
         return Err(Error::BadPageSize(format!("{:?}", layout.size_pt)));
     }
     let scale = slide_width_pt / layout.size_pt.0;
+    let image_scale = input.image.width as f64 / layout.size_pt.0;
+    let px_to_slide = scale / image_scale.max(f64::EPSILON);
 
     let mut report = PageReport::default();
-    let image_scale = input.image.width as f64 / layout.size_pt.0;
+    let mut erase_regions: Vec<EraseRegion> = Vec::new();
 
-    // ── 1. 文字框 ──────────────────────────────────────────────────────────
+    let text_blocks: Vec<&Block> = layout.text_blocks().collect();
+    let mut consumed = vec![false; text_blocks.len()];
+
+    let env = TextEnv {
+        scale,
+        layout_width_pt: layout.size_pt.0,
+        slide_width_pt,
+        slide_height_pt,
+        latin_font,
+        east_asian_font,
+        text_autofit: options.text_autofit,
+        text_mode: options.text_mode,
+    };
+
+    // ── 1A. 原生表格（layout.tables 與影像正交格線偵測）────────────────────────
+    let mut emitted_table_bboxes: Vec<BBox> = Vec::new();
+    if options.text_mode != TextMode::Overlay {
+        for (tbl_idx, tbl) in layout.tables.iter().enumerate() {
+            let shape =
+                elements::table_shape_from_layout(tbl, tbl_idx, scale, latin_font, east_asian_font);
+            deck.push_table(index, &shape).map_err(Error::Ooxml)?;
+            emitted_table_bboxes.push(tbl.bbox);
+            for (idx, block) in text_blocks.iter().enumerate() {
+                if consumed[idx] {
+                    continue;
+                }
+                let cx = (block.bbox.left + block.bbox.right) / 2;
+                let cy = (block.bbox.top + block.bbox.bottom) / 2;
+                if cx >= tbl.bbox.left - 4
+                    && cx <= tbl.bbox.right + 4
+                    && cy >= tbl.bbox.top - 4
+                    && cy <= tbl.bbox.bottom + 4
+                {
+                    consumed[idx] = true;
+                }
+            }
+            if options.text_mode == TextMode::Erase {
+                let tbl_px = tbl
+                    .bbox
+                    .scale(image_scale)
+                    .clamp(input.image.width as i64, input.image.height as i64);
+                erase_regions.push(EraseRegion {
+                    region: tbl.bbox,
+                    mask: Mask::from_bbox(input.image.width, input.image.height, tbl_px),
+                    highlight_mask: None,
+                    expand_px: 2,
+                    container_bg: elements::sample_box_outer_bg(input.image, tbl_px),
+                    stroke_color: [0, 0, 0],
+                    full_box_erase: true,
+                });
+            }
+        }
+
+        if options.extract_containers {
+            let detected_grids = n2p_image::detect_grid_tables(input.image);
+            for grid in detected_grids {
+                let grid_layout_bbox = BBox::new(
+                    (grid.bbox.left as f64 / image_scale).floor() as i64,
+                    (grid.bbox.top as f64 / image_scale).floor() as i64,
+                    (grid.bbox.right as f64 / image_scale).ceil() as i64,
+                    (grid.bbox.bottom as f64 / image_scale).ceil() as i64,
+                );
+                if emitted_table_bboxes
+                    .iter()
+                    .any(|b| b.iou(&grid_layout_bbox) > 0.3)
+                {
+                    continue;
+                }
+                if let Some((shape, layout_bbox, matched)) = elements::table_shape_from_grid(
+                    input.image,
+                    &grid,
+                    emitted_table_bboxes.len(),
+                    &text_blocks,
+                    &consumed,
+                    image_scale,
+                    scale,
+                    latin_font,
+                    east_asian_font,
+                ) {
+                    deck.push_table(index, &shape).map_err(Error::Ooxml)?;
+                    elements::push_table_header_icons(
+                        deck,
+                        index,
+                        input.image,
+                        &grid,
+                        &text_blocks,
+                        &matched,
+                        image_scale,
+                        px_to_slide,
+                        options.vectorize_objects,
+                        emitted_table_bboxes.len(),
+                    )?;
+                    emitted_table_bboxes.push(layout_bbox);
+                    for idx in matched {
+                        consumed[idx] = true;
+                    }
+                    if options.text_mode == TextMode::Erase {
+                        erase_regions.push(EraseRegion {
+                            region: layout_bbox,
+                            mask: Mask::from_bbox(input.image.width, input.image.height, grid.bbox),
+                            highlight_mask: None,
+                            expand_px: 2,
+                            container_bg: elements::sample_box_outer_bg(input.image, grid.bbox),
+                            stroke_color: grid.line_color,
+                            full_box_erase: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 1B. 原生 UI 帶框卡片群組（物件模式 + extract_containers）──────────────
+    if options.extract_objects
+        && options.extract_containers
+        && options.text_mode == TextMode::Erase
+        && options.erase_background_regions
+    {
+        let mut active_indices = Vec::new();
+        let mut text_bboxes_px = Vec::new();
+        for (idx, block) in text_blocks.iter().enumerate() {
+            if consumed[idx] || should_skip(block) {
+                continue;
+            }
+            active_indices.push(idx);
+            text_bboxes_px.push(
+                block
+                    .bbox
+                    .scale(image_scale)
+                    .clamp(input.image.width as i64, input.image.height as i64),
+            );
+        }
+
+        let containers = n2p_image::detect_ui_containers(input.image, &text_bboxes_px);
+        let mut card_count = 0usize;
+        for card in containers
+            .into_iter()
+            .filter(|c| c.kind == ContainerKind::BorderedCard)
+        {
+            let card_layout_bbox = BBox::new(
+                (card.bbox.left as f64 / image_scale).floor() as i64,
+                (card.bbox.top as f64 / image_scale).floor() as i64,
+                (card.bbox.right as f64 / image_scale).ceil() as i64,
+                (card.bbox.bottom as f64 / image_scale).ceil() as i64,
+            );
+            // 絕不與已建置的原生表格重疊（避免把表格儲存格再包成重複卡片群組）
+            let overlaps_table = emitted_table_bboxes.iter().any(|tbl| {
+                if tbl.iou(&card_layout_bbox) > 0.05 {
+                    return true;
+                }
+                let ix0 = tbl.left.max(card_layout_bbox.left);
+                let iy0 = tbl.top.max(card_layout_bbox.top);
+                let ix1 = tbl.right.min(card_layout_bbox.right);
+                let iy1 = tbl.bottom.min(card_layout_bbox.bottom);
+                if ix1 > ix0 && iy1 > iy0 {
+                    let inter = ((ix1 - ix0) * (iy1 - iy0)) as f64;
+                    let card_area =
+                        (card_layout_bbox.width().max(1) * card_layout_bbox.height().max(1)) as f64;
+                    inter / card_area > 0.15
+                } else {
+                    false
+                }
+            });
+            if overlaps_table {
+                continue;
+            }
+
+            let mut card_text_boxes = Vec::new();
+            let mut card_text_px = Vec::new();
+            let mut card_consumed_indices = Vec::new();
+
+            for &local_idx in &card.text_indices {
+                let Some(&block_idx) = active_indices.get(local_idx) else {
+                    continue;
+                };
+                if consumed[block_idx] {
+                    continue;
+                }
+                let block = text_blocks[block_idx];
+                if let Some((tb, _)) =
+                    build_text_box_and_erase(input.image, block, image_scale, &env)
+                {
+                    card_text_boxes.push(tb);
+                    card_text_px.push(text_bboxes_px[local_idx]);
+                    card_consumed_indices.push(block_idx);
+                }
+            }
+
+            if card_text_boxes.is_empty() {
+                continue;
+            }
+
+            let icons = elements::extract_card_interior_icons(
+                deck,
+                index,
+                input.image,
+                &card,
+                &card_text_px,
+                px_to_slide,
+                options.vectorize_objects,
+                card_count,
+            )?;
+            let group =
+                elements::build_card_group(&card, card_count, px_to_slide, icons, card_text_boxes);
+            deck.push_group(index, &group).map_err(Error::Ooxml)?;
+            card_count += 1;
+
+            for block_idx in card_consumed_indices {
+                consumed[block_idx] = true;
+                report.text_boxes += 1;
+            }
+
+            erase_regions.push(EraseRegion {
+                region: card_layout_bbox,
+                mask: Mask::from_bbox(input.image.width, input.image.height, card.bbox),
+                highlight_mask: None,
+                expand_px: 2,
+                container_bg: elements::sample_box_outer_bg(input.image, card.bbox),
+                stroke_color: card.stroke_rgb.unwrap_or([0, 0, 0]),
+                full_box_erase: true,
+            });
+        }
+    }
+
+    // ── 1C. 其餘獨立文字框 ─────────────────────────────────────────────────
     //
     // 同時記下「真的轉成文字框」的區塊與其擦除範圍。背景擦除只處理這些 ——
     // 沒轉成文字框的區塊（例如只有一個 `◎` 的子彈點）必須留在背景上，
     // 擦掉就等於把原稿的圖示刪了。
-    let mut erase_regions: Vec<EraseRegion> = Vec::new();
-    for block in layout.text_blocks() {
-        // 先用幾何判斷把左側的項目符號／小圖示從 bbox 排除，再拿「純文字 bbox」
-        // 去算字級、置中與擦除。少了這一步，bbox 含子彈點會讓字級偏大、
-        // 文字置中後壓到子彈點上。
-        let text_region = trim_block_icon(input.image, block.bbox, image_scale, &block.text);
-
-        // 短小的非中文區塊若壓在圖形上，通常是 Vision 把裝飾讀成文字
-        // （第 3 頁的引號裝飾被讀成 "99"）。這種區塊留給背景，不要重複畫一次。
-        if is_decoration_block(input.image, text_region, image_scale, &block.text) {
-            report.skipped_text += 1;
+    for (idx, block) in text_blocks.iter().enumerate() {
+        if consumed[idx] {
             continue;
         }
-        // 文字區域分析：Otsu ∪ 自適應求筆畫遮罩，同時取得文字色與字重。
-        let em_px = estimate_font_size(block, scale) / scale.max(f64::EPSILON) * image_scale;
-        let analysis = n2p_image::textmask::analyze_with_line_height(
-            input.image,
-            text_region.scale(image_scale),
-            em_px,
-        );
-        let text_color = analysis.color;
-        let stroke_mask = Some(analysis.mask.clone());
-
-        let env = TextEnv {
-            scale,
-            slide_width_pt,
-            slide_height_pt,
-            latin_font,
-            east_asian_font,
-            text_autofit: options.text_autofit,
-            text_mode: options.text_mode,
-        };
-        let Some(text_box) = text_box_for(block, text_region, &env, text_color) else {
+        let Some((text_box, block_erases)) =
+            build_text_box_and_erase(input.image, block, image_scale, &env)
+        else {
             report.skipped_text += 1;
             continue;
-        };
-        let text_box = text_box.bold(analysis.is_bold);
-        let text_box = if options.text_mode == TextMode::Overlay {
-            // 疊加式：文字全透明，背景不動
-            text_box.text_alpha(0)
-        } else if options.text_mode == TextMode::Cover {
-            // 取文字框外圍的顏色當底色 —— 那一圈基本上是背景
-            let pad_px =
-                (text_box.font_size_pt / scale.max(f64::EPSILON) * image_scale * 0.35) as i64 + 3;
-            let fill = background_color(input.image, text_region.scale(image_scale), pad_px);
-            text_box.fill(fill)
-        } else {
-            text_box
         };
         deck.push_text_box(index, &text_box).map_err(Error::Ooxml)?;
         report.text_boxes += 1;
 
-        // 擦除範圍 = 同一塊「純文字」區域，因此字級、位置、擦除三者一致。
-        if options.text_mode == TextMode::Overlay {
-            continue;
-        }
-        if let Some(mask) = stroke_mask {
-            erase_regions.push(EraseRegion {
-                region: text_region,
-                mask,
-                expand_px: mask_expand_px(
-                    input.image,
-                    text_region.scale(image_scale),
-                    em_px,
-                    text_color,
-                ),
-                flat_background: is_flat_background(
-                    input.image,
-                    text_region.scale(image_scale),
-                    em_px,
-                ),
-            });
+        if options.text_mode != TextMode::Overlay {
+            erase_regions.extend(block_erases);
         }
     }
 
@@ -420,35 +616,181 @@ fn build_page(
     }
 
     // ── 3. 背景 ────────────────────────────────────────────────────────────
-    let (background, objects) = prepare_background(input, options, &erase_regions)?;
-    deck.set_background_picture(index, background, "png")
+    let (background, bg_ext, objects) =
+        prepare_background(input, options, &erase_regions, custom_inpaint)?;
+    deck.set_background_picture(index, background, bg_ext)
         .map_err(Error::Ooxml)?;
     // 物件置底（在文字之下、背景之上）。
     for (number, object) in objects.into_iter().enumerate() {
-        deck.insert_picture_at_bottom(
-            index,
-            object.png,
-            "png",
-            Rect::ltrb(
-                object.layout_ltrb[0] * scale,
-                object.layout_ltrb[1] * scale,
-                object.layout_ltrb[2] * scale,
-                object.layout_ltrb[3] * scale,
-            ),
-            &format!("object-{}", number + 1),
-        )
-        .map_err(Error::Ooxml)?;
+        let rect = Rect::ltrb(
+            object.layout_ltrb[0] * scale,
+            object.layout_ltrb[1] * scale,
+            object.layout_ltrb[2] * scale,
+            object.layout_ltrb[3] * scale,
+        );
+        let name = format!("object-{}", number + 1);
+        if let Some(svg) = object.svg {
+            deck.insert_svg_picture_at_bottom(index, object.png, svg, rect, &name)
+                .map_err(Error::Ooxml)?;
+        } else {
+            deck.insert_picture_at_bottom(index, object.png, "png", rect, &name)
+                .map_err(Error::Ooxml)?;
+        }
         report.pictures += 1;
     }
 
-    let _ = image_scale;
     Ok(report)
 }
 
-/// 由區塊產生文字框；跳過空白與 NotebookLM 頁尾水印。
+/// 分析單一文字區塊並建構可編輯 `TextBox` 與對應的 `EraseRegion` 清單。
+fn build_text_box_and_erase(
+    image: &RgbImage,
+    block: &Block,
+    image_scale: f64,
+    env: &TextEnv<'_>,
+) -> Option<(TextBox, Vec<EraseRegion>)> {
+    if should_skip(block) {
+        return None;
+    }
+
+    let is_vertical = block.direction == TextDirection::VerticalEa;
+    let has_structured_bullets = block.lines.iter().any(|l| l.bullet.is_some());
+
+    // 非直排、非結構化條列時，用幾何投影排除左側裝飾小圖示（保留於背景）；
+    // 結構化條列（`<a:buChar>`）則保留原 `block.bbox` 連同原稿黑點一起擦除。
+    let text_region = if is_vertical || has_structured_bullets {
+        block.bbox
+    } else {
+        trim_block_icon(image, block.bbox, image_scale, &block.text)
+    };
+
+    // 短小的非中文區塊若壓在圖形上，通常是 Vision 把裝飾讀成文字
+    if !is_vertical && is_decoration_block(image, text_region, image_scale, &block.text) {
+        return None;
+    }
+
+    let font_size_pt = estimate_font_size(block, env.scale);
+    let em_px = font_size_pt / env.scale.max(f64::EPSILON) * image_scale;
+    let region_px = text_region
+        .scale(image_scale)
+        .clamp(image.width as i64, image.height as i64);
+
+    let analysis = n2p_image::textmask::analyze_with_line_height(image, region_px, em_px);
+    let container_bg = n2p_image::sample_local_container_bg(image, region_px, &analysis.mask);
+
+    let rich = elements::analyze_rich_block(
+        image,
+        block,
+        text_region,
+        &analysis.mask,
+        analysis.color,
+        analysis.is_bold,
+        em_px,
+        font_size_pt,
+        image_scale,
+        env.text_mode == TextMode::Overlay,
+        BULLET_CHARS,
+    );
+
+    let text_color = if rich.use_rich {
+        rich.dominant_color
+    } else {
+        analysis.color
+    };
+    let mut text_box = text_box_for(block, text_region, env, text_color, rich.has_bullets)?;
+    text_box = text_box.bold(if rich.use_rich {
+        rich.is_bold
+    } else {
+        analysis.is_bold
+    });
+    if rich.use_rich && !rich.paragraphs.is_empty() {
+        text_box = text_box.rich_paragraphs(rich.paragraphs);
+    }
+
+    let text_box = if env.text_mode == TextMode::Overlay {
+        text_box.text_alpha(0)
+    } else if env.text_mode == TextMode::Cover {
+        let pad_px =
+            (text_box.font_size_pt / env.scale.max(f64::EPSILON) * image_scale * 0.35) as i64 + 3;
+        let fill = background_color(image, region_px, pad_px);
+        text_box.fill(fill)
+    } else {
+        text_box
+    };
+
+    let erases = if env.text_mode == TextMode::Overlay {
+        Vec::new()
+    } else {
+        // 若多行水平區塊橫跨明暗反差極大的不同底色帶（例如亮銀色標題條＋深黑底內文），
+        // 整塊單次 Otsu 會把亮色條誤認成筆畫抹黑；改為逐行各自分析並以該行局部底色修補。
+        let line_boxes: Vec<BBox> = if !is_vertical && block.lines.len() >= 2 {
+            block
+                .lines
+                .iter()
+                .filter_map(|l| (!l.text().trim().is_empty()).then_some(l.bbox?))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut per_line_erases: Option<Vec<EraseRegion>> = None;
+        if line_boxes.len() >= 2 {
+            let mut min_luma = f64::INFINITY;
+            let mut max_luma = f64::NEG_INFINITY;
+            let mut line_data = Vec::with_capacity(line_boxes.len());
+            for lb in &line_boxes {
+                let lb_px = lb
+                    .scale(image_scale)
+                    .clamp(image.width as i64, image.height as i64);
+                if lb_px.is_empty() {
+                    continue;
+                }
+                let la = n2p_image::textmask::analyze_with_line_height(image, lb_px, em_px);
+                let lbg = n2p_image::sample_local_container_bg(image, lb_px, &la.mask);
+                let luma = 0.299 * lbg.color[0] as f64
+                    + 0.587 * lbg.color[1] as f64
+                    + 0.114 * lbg.color[2] as f64;
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+                line_data.push((*lb, lb_px, la, lbg));
+            }
+            if max_luma - min_luma > 65.0 && line_data.len() >= 2 {
+                let mut out = Vec::with_capacity(line_data.len());
+                for (lb, lb_px, la, lbg) in line_data {
+                    out.push(EraseRegion {
+                        region: lb,
+                        mask: la.mask,
+                        highlight_mask: None,
+                        expand_px: mask_expand_px(image, lb_px, em_px, la.color, lbg.mad),
+                        container_bg: lbg,
+                        stroke_color: la.color,
+                        full_box_erase: false,
+                    });
+                }
+                per_line_erases = Some(out);
+            }
+        }
+        if let Some(lines) = per_line_erases {
+            lines
+        } else {
+            vec![EraseRegion {
+                region: text_region,
+                mask: analysis.mask,
+                highlight_mask: rich.highlight_mask,
+                expand_px: mask_expand_px(image, region_px, em_px, text_color, container_bg.mad),
+                container_bg,
+                stroke_color: text_color,
+                full_box_erase: false,
+            }]
+        }
+    };
+
+    Some((text_box, erases))
+}
+
 /// 產生文字框所需的環境資訊（避免參數列過長）。
 struct TextEnv<'a> {
     scale: f64,
+    layout_width_pt: f64,
     slide_width_pt: f64,
     slide_height_pt: f64,
     latin_font: &'a str,
@@ -462,9 +804,11 @@ fn text_box_for(
     region: BBox,
     env: &TextEnv<'_>,
     text_color: [u8; 3],
+    has_structured_bullets: bool,
 ) -> Option<TextBox> {
     let TextEnv {
         scale,
+        layout_width_pt,
         slide_width_pt,
         slide_height_pt,
         latin_font,
@@ -482,17 +826,6 @@ fn text_box_for(
     let by2 = region.bottom as f64;
 
     let font_size_pt = estimate_font_size(block, scale);
-
-    let is_title = block.kind == BlockKind::ParagraphTitle;
-    let (alignment, h_padding) = if is_title {
-        (Align::Left, H_PADDING_TITLE_PT)
-    } else {
-        (
-            body_alignment(block, font_size_pt / scale.max(f64::EPSILON)),
-            H_PADDING_BODY_PT,
-        )
-    };
-
     let left = bx1 * scale;
     let top = by1 * scale + TEXT_DELTA_Y_PT;
     let right = bx2 * scale;
@@ -504,28 +837,84 @@ fn text_box_for(
         return None;
     }
 
+    // 東亞直排（`vert="eaVert"`）：上下多留 `0.4 * font_size_pt` 防止 PowerPoint 截斷「／！」。
+    if block.direction == TextDirection::VerticalEa {
+        let col_count = block.lines.len().max(1) as f64;
+        let max_col_units = block
+            .lines
+            .iter()
+            .map(|l| fontsize::full_width_units(&l.text()))
+            .fold(0.0_f64, f64::max)
+            .max(fontsize::full_width_units(&block.text) / col_count);
+        let needed_height_pt = (max_col_units * font_size_pt).max(box_height_pt);
+        let needed_width_pt =
+            ((col_count * LINE_SPACING_RATIO + TEXT_SLACK_LINES) * font_size_pt).max(box_width_pt);
+        let v_pad = (font_size_pt * 0.4).max(V_PADDING_PT);
+        let h_pad = H_PADDING_TITLE_PT;
+        let cx = (left + right) / 2.0;
+        let cy = (top + bottom) / 2.0;
+        let rect = Rect::ltrb(
+            (cx - needed_width_pt / 2.0 - h_pad).max(0.0),
+            (cy - needed_height_pt / 2.0 - v_pad).max(0.0),
+            (cx + needed_width_pt / 2.0 + h_pad).min(slide_width_pt),
+            (cy + needed_height_pt / 2.0 + v_pad).min(slide_height_pt),
+        );
+        if rect.width_pt() <= 0.0 || rect.height_pt() <= 0.0 {
+            return None;
+        }
+        let mut text_box = TextBox::new(
+            format!("Block_{}", block.kind.label()),
+            block.text.clone(),
+            rect,
+        )
+        .font(latin_font, font_size_pt)
+        .color(text_color)
+        .align(Align::Center)
+        .vertical(true)
+        .wrap(n2p_ooxml::Wrap::None);
+        text_box.anchor = Anchor::Middle;
+        if let Some(ea) = east_asian_font {
+            text_box = text_box.east_asian_font(ea);
+        }
+        if text_autofit {
+            text_box = text_box.autofit(AutoFit::Normal);
+        }
+        return Some(text_box);
+    }
+
+    let is_title = block.kind == BlockKind::ParagraphTitle;
+    let (alignment, h_padding) = if is_title {
+        let explicit = explicit_block_align(block);
+        (explicit.unwrap_or(Align::Left), H_PADDING_TITLE_PT)
+    } else if has_structured_bullets {
+        (Align::Left, H_PADDING_BODY_PT)
+    } else {
+        (
+            body_alignment_with_page(
+                block,
+                font_size_pt / scale.max(f64::EPSILON),
+                layout_width_pt,
+            ),
+            H_PADDING_BODY_PT,
+        )
+    };
+
     // 依「字級 × 行數」重算需要的空間。
-    //
-    // 不能直接用 bbox 當框：bbox 是貼齊墨跡的，而 PowerPoint 會在第一行上方加行距、
-    // 最後一行下方加 descender，所以兩行字的墨跡框裝不下兩行字。字級估得越準，
-    // 這個誤差越明顯（文字溢出框外，甚至被折行）。
     let line_count = block.lines.len().max(1) as f64;
-    // 用剝掉項目符號後的文字算寬度 —— 否則會把子彈點的寬度算進去，
-    // 文字框因此變寬、置中後往左壓到子彈點上。
-    // 框寬用「最寬的那一行」，不是所有行的總和 ——
-    // 舊版把整段的字數加起來，多行區塊的框會寬到蓋住旁邊的插圖。
     let units = block
         .lines
         .iter()
         .map(|line| fontsize::full_width_units(strip_leading_bullet(&line.text()).0))
         .fold(0.0_f64, f64::max)
         .max(fontsize::full_width_units(strip_leading_bullet(&block.text).0) / line_count);
-    let needed_width_pt = (units * font_size_pt).max(box_width_pt);
-    // 高度取「估算值」與「原 bbox」的較大者：字型的行距比原稿緊時，
-    // 純估算會讓框比原稿矮，覆蓋式就會露出下面的原稿文字。
+    let bullet_indent_extra = if has_structured_bullets {
+        font_size_pt * 1.35
+    } else {
+        0.0
+    };
+    let needed_width_pt = (units * font_size_pt + bullet_indent_extra).max(box_width_pt);
     let needed_height_pt =
         ((line_count * LINE_SPACING_RATIO + TEXT_SLACK_LINES) * font_size_pt).max(box_height_pt);
-    // 覆蓋式要把原稿的外框光暈也蓋住，留白稍大一點
     let cover_padding_pt = if text_mode == TextMode::Cover {
         font_size_pt * 0.18
     } else {
@@ -543,6 +932,17 @@ fn text_box_for(
                 (cx - half_w).max(0.0),
                 (cy - half_h).max(0.0),
                 (cx + half_w).min(slide_width_pt),
+                (cy + half_h).min(slide_height_pt),
+            )
+        }
+        // 靠右的內文（如右下角署名 `—— 某某某`）：右緣貼齊原稿
+        (Align::Right, _) => {
+            let cy = (top + bottom) / 2.0;
+            let half_h = (needed_height_pt / 2.0) + V_PADDING_PT;
+            Rect::ltrb(
+                (right - needed_width_pt - h_padding * 2.0).max(0.0),
+                (cy - half_h).max(0.0),
+                right.min(slide_width_pt),
                 (cy + half_h).min(slide_height_pt),
             )
         }
@@ -568,7 +968,6 @@ fn text_box_for(
     if rect.width_pt() <= 0.0 || rect.height_pt() <= 0.0 {
         return None;
     }
-    // 覆蓋式要在文字周圍多留一點，把原稿的外框光暈一起蓋住
     let rect = Rect::ltrb(
         (rect.left_pt - cover_padding_pt).max(0.0),
         (rect.top_pt - cover_padding_pt).max(0.0),
@@ -584,7 +983,6 @@ fn text_box_for(
     .font(latin_font, font_size_pt)
     .color(text_color)
     .align(alignment)
-    // 原稿每個視覺行就是一行：不讓 PowerPoint 重新折行，位置才不會跑掉。
     .wrap(n2p_ooxml::Wrap::None);
     if let Some(ea) = east_asian_font {
         text_box = text_box.east_asian_font(ea);
@@ -595,14 +993,46 @@ fn text_box_for(
     Some(text_box)
 }
 
-/// 內文的對齊方式：各行左緣對齊、中心卻參差 → 靠左；其餘置中。
-///
-/// 條列與段落在原稿多半靠左，一律置中會讓長短不一的行往中間縮。單行或分不出來時
-/// 維持置中：以原框中心放大，字寬估錯也不會整段偏移。左緣容許差 2 em，因為子彈點
-/// 後的續行會內縮約 1–1.5 個字；`em` 與行框同單位。
+/// 若區塊內行皆明確指定同一種非 `Auto` 對齊，回傳該對齊。
+fn explicit_block_align(block: &Block) -> Option<Align> {
+    let mut found: Option<Align> = None;
+    for line in &block.lines {
+        if let Some(a) = elements::map_paragraph_align(line.align) {
+            if let Some(prev) = found {
+                if prev != a {
+                    return Some(prev);
+                }
+            } else {
+                found = Some(a);
+            }
+        }
+    }
+    found
+}
+
+/// 內文的對齊方式：支援左對齊、右對齊（含多行右齊與單行右半部署名 `——`）、否則置中。
+#[cfg_attr(not(test), allow(dead_code))]
 fn body_alignment(block: &Block, em: f64) -> Align {
+    body_alignment_with_page(block, em, 0.0)
+}
+
+fn body_alignment_with_page(block: &Block, em: f64, layout_width_pt: f64) -> Align {
+    if let Some(explicit) = explicit_block_align(block) {
+        return explicit;
+    }
+    if block.lines.iter().any(|l| l.bullet.is_some()) {
+        return Align::Left;
+    }
     let boxes: Vec<BBox> = block.lines.iter().filter_map(|line| line.bbox).collect();
     if boxes.len() < 2 || em <= 0.0 {
+        let trimmed = block.text.trim_start();
+        let is_attribution =
+            trimmed.starts_with("——") || trimmed.starts_with('—') || trimmed.starts_with("--");
+        if is_attribution
+            && (layout_width_pt <= 0.0 || block.bbox.right as f64 > layout_width_pt * 0.55)
+        {
+            return Align::Right;
+        }
         return Align::Center;
     }
     let spread = |values: &[f64]| {
@@ -611,12 +1041,16 @@ fn body_alignment(block: &Block, em: f64) -> Align {
         max - min
     };
     let lefts: Vec<f64> = boxes.iter().map(|b| b.left as f64).collect();
+    let rights: Vec<f64> = boxes.iter().map(|b| b.right as f64).collect();
     let centers: Vec<f64> = boxes
         .iter()
         .map(|b| (b.left + b.right) as f64 / 2.0)
         .collect();
-    let (left_spread, center_spread) = (spread(&lefts), spread(&centers));
-    if left_spread <= 2.0 * em && center_spread - left_spread >= em {
+    let (left_spread, center_spread, right_spread) =
+        (spread(&lefts), spread(&centers), spread(&rights));
+    if right_spread <= 1.5 * em && left_spread >= 1.2 * em && right_spread < left_spread {
+        Align::Right
+    } else if left_spread <= 2.0 * em && center_spread - left_spread >= em {
         Align::Left
     } else {
         Align::Center
@@ -723,6 +1157,25 @@ fn should_skip(block: &Block) -> bool {
 ///
 /// 舊版用 `bbox高度 × 0.75`，對 Vision 的貼齊墨跡框會系統性偏小 30% 以上。
 fn estimate_font_size(block: &Block, scale: f64) -> f64 {
+    if block.direction == TextDirection::VerticalEa {
+        let height_pt = block.bbox.height().max(1) as f64 * scale;
+        let width_pt = block.bbox.width().max(1) as f64 * scale;
+        let col_count = block.lines.len().max(1) as f64;
+        let units = block
+            .lines
+            .iter()
+            .map(|l| fontsize::full_width_units(&l.text()))
+            .fold(0.0_f64, f64::max)
+            .max(fontsize::full_width_units(&block.text) / col_count)
+            .max(1.0);
+        let by_h = height_pt / units;
+        let max_by_w = ((width_pt / col_count) * 0.90).max(MIN_FONT_SIZE_PT);
+        return by_h
+            .min(max_by_w)
+            .clamp(MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT)
+            .round();
+    }
+
     // 行距
     let by_pitch = line_pitch_pt(block)
         .map(|pitch| pitch * scale)
@@ -951,7 +1404,13 @@ const LIGHT_TEXT_LUMA: f64 = 160.0;
 /// - **3–6 px**（本函式）→ 剛好蓋掉亮邊，光暈本身留著當新文字的自然外光。
 ///
 /// `N2P_GLOW` 可覆寫（除錯用）。
-fn mask_expand_px(image: &n2p_core::RgbImage, bbox: BBox, em_px: f64, text_color: [u8; 3]) -> u32 {
+fn mask_expand_px(
+    image: &n2p_core::RgbImage,
+    bbox: BBox,
+    em_px: f64,
+    text_color: [u8; 3],
+    container_mad: f64,
+) -> u32 {
     let text_luma = 0.2126 * text_color[0] as f64
         + 0.7152 * text_color[1] as f64
         + 0.0722 * text_color[2] as f64;
@@ -960,16 +1419,12 @@ fn mask_expand_px(image: &n2p_core::RgbImage, bbox: BBox, em_px: f64, text_color
             return parsed.round().clamp(0.0, 256.0) as u32;
         }
     }
-    if is_flat_background(image, bbox, em_px) {
-        // 平坦背景：連柔邊光暈一起擦，插值填色可以補得很乾淨。
-        ((em_px * 0.30).round() as u32).clamp(4, 40)
+    if container_mad < 8.0 || is_flat_background(image, bbox, em_px) {
+        // 平坦背景或純色色帶：連柔邊光暈一起擦，搭配色彩護欄修補極乾淨。
+        ((em_px * 0.28).round() as u32).clamp(4, 32)
     } else {
         // 有紋理：只擦到抗鋸齒亮邊，光暈留著當新文字的外光。
         if em_px > LARGE_TEXT_EM_PX && text_luma > LIGHT_TEXT_LUMA {
-            // 大標題的「亮字 + 暗投影」：投影環隨字級變寬（CH1 第 1 頁 em≈180 px
-            // 約 13 px），6 px 蓋不住，修補後會留下字形暗斑。約 0.13 個字高
-            // 實測最乾淨；0.22 em 以上 LaMa 會補出灰白雲塊。只限亮字 —— 深色
-            // 或彩色字（CH3 第 6 頁銅牌上的紅字）放大後 LaMa 會補出紅斑。
             ((em_px * 0.13).round() as u32).clamp(6, 24)
         } else {
             ((em_px * 0.04).round() as u32).clamp(3, 6)
@@ -986,21 +1441,26 @@ fn is_flat_background(image: &n2p_core::RgbImage, bbox: BBox, em_px: f64) -> boo
 
 struct EraseRegion {
     region: BBox,
-    /// 已算好的筆畫遮罩（只含文字筆畫）。
+    /// 已算好的筆畫遮罩（只含文字筆畫，或 `full_box_erase` 時為整塊卡片／表格遮罩）。
     mask: Mask,
+    /// 行內螢光底色遮罩（需要與文字一併移除，不殘留黃底條）。
+    highlight_mask: Option<Mask>,
     /// 擦除前遮罩要往外擴幾個像素（吃掉抗鋸齒亮邊與光暈）。
     expand_px: u32,
-    /// 背景是否平坦（色塊／漸層）。平坦時用插值填色最乾淨；
-    /// 有紋理時才交給 LaMa 重建。
-    flat_background: bool,
+    /// 容器局部背景資訊（區分平坦底／彩色色帶與複雜紋理）。
+    container_bg: ContainerBg,
+    /// 文字筆畫主色（供色彩受限膨脹分辨反鋸齒過渡 vs 異色插畫）。
+    stroke_color: [u8; 3],
+    /// `true` 表示移除整個容器／表格區域（如已重建的卡片或表格）。
+    full_box_erase: bool,
 }
 
 fn prepare_background(
     input: &PageInput<'_>,
     options: &BuildOptions,
     erase_regions: &[EraseRegion],
-) -> Result<(Vec<u8>, Vec<ExtractedObject>)> {
-    let _ = input.layout;
+    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
+) -> Result<(Vec<u8>, &'static str, Vec<ExtractedObject>)> {
     let layout = input.layout;
     let mut image = match options.background_resolution {
         BackgroundResolution::FullImage => input.image.clone(),
@@ -1033,17 +1493,23 @@ fn prepare_background(
         }
     }
 
-    // 已擦字區域（以背景圖當下的尺寸記錄）。SAM 會把文字塗抹塊當成物件，
-    // 用這張遮罩把它們濾掉。
+    // 已擦字／已重建卡片區域（以背景圖當下的尺寸記錄）。SAM 與平坦物件切圖會避開這些區域。
     let mut erased_text = Mask::new(image.width, image.height);
+    // 頁面級複雜背景待修補遮罩：若啟用雲端生成式去字，整頁合併只呼叫一次 API。
+    let mut page_complex_mask = Mask::new(image.width, image.height);
+    let has_custom_inpaint = custom_inpaint.is_some();
 
     if options.erase_background_regions && options.text_mode == TextMode::Erase {
         let image_scale = image.width as f64 / layout.size_pt.0;
+        let ratio = input.image.width as f64 / image.width as f64;
         for EraseRegion {
             region,
             mask,
+            highlight_mask,
             expand_px,
-            flat_background,
+            container_bg,
+            stroke_color,
+            full_box_erase,
         } in erase_regions
         {
             let bbox = region
@@ -1052,27 +1518,71 @@ fn prepare_background(
             if bbox.is_empty() {
                 continue;
             }
-            // 筆畫遮罩是以原始頁面影像的尺寸算的；背景縮成頁面尺寸（預設）時要
-            // 換算過來，否則遮罩座標全部落在影像外，文字一個像素都不會被擦掉。
-            let ratio = input.image.width as f64 / image.width as f64;
-            let scaled;
+
+            // 整塊容器（原生卡片／表格）移除：用外圍背景色填平，並寫入 erased_text 防止 SAM 重複切出
+            if *full_box_erase {
+                let pad_box = expand_bbox(bbox, 2).clamp(image.width as i64, image.height as i64);
+                let box_mask = Mask::from_bbox(image.width, image.height, pad_box);
+                mark_bbox(&mut erased_text, pad_box);
+                if container_bg.mad < 8.0 {
+                    n2p_image::inpaint_mask_color_guarded(
+                        &mut image,
+                        &box_mask,
+                        container_bg.outer_color,
+                        36,
+                    );
+                } else if has_custom_inpaint {
+                    merge_scaled(&mut page_complex_mask, &box_mask);
+                } else if let Some(engine) = engine_guard.as_mut().and_then(|guard| guard.as_mut())
+                {
+                    if let Err(error) = engine.inpaint_mask(&mut image, &box_mask) {
+                        eprintln!("  ! LaMa 容器修補失敗（{error}），改用插值");
+                        n2p_image::inpaint_mask_in_place(
+                            &mut image,
+                            &box_mask,
+                            n2p_image::InpaintMethod::NearestNeighbour,
+                        );
+                    }
+                } else {
+                    n2p_image::inpaint_mask_in_place(
+                        &mut image,
+                        &box_mask,
+                        n2p_image::InpaintMethod::NearestNeighbour,
+                    );
+                }
+                continue;
+            }
+
+            // 筆畫遮罩是以原始頁面影像的尺寸算的；背景縮成頁面尺寸（預設）時要換算過來。
+            let scaled_mask;
             let (mask, expand_px) = if mask.width == image.width && mask.height == image.height {
                 (mask, *expand_px)
             } else {
                 let mut converted = Mask::new(image.width, image.height);
                 merge_scaled(&mut converted, mask);
-                scaled = converted;
-                (&scaled, ((*expand_px as f64 / ratio).round() as u32).max(1))
+                scaled_mask = converted;
+                (
+                    &scaled_mask,
+                    ((*expand_px as f64 / ratio).round() as u32).max(1),
+                )
             };
-            let expand_px = &expand_px;
-            match options.erase_mode {
-                EraseMode::Flat | EraseMode::Inpaint => mark_bbox(&mut erased_text, bbox),
-                EraseMode::StrokeMask => merge_scaled(&mut erased_text, mask),
-                EraseMode::Lama => {}
-            }
+
+            let scaled_hl: Option<Mask> = highlight_mask.as_ref().and_then(|hl| {
+                if hl.is_empty() {
+                    return None;
+                }
+                if hl.width == image.width && hl.height == image.height {
+                    Some(hl.clone())
+                } else {
+                    let mut converted = Mask::new(image.width, image.height);
+                    merge_scaled(&mut converted, hl);
+                    Some(converted)
+                }
+            });
+
             match options.erase_mode {
                 EraseMode::Flat => {
-                    // Python 版行為：整塊填成邊緣主色。
+                    mark_bbox(&mut erased_text, bbox);
                     let (_, fill_color) = edge_diversity(&image, bbox, ERASE_TOLERANCE);
                     for y in bbox.top..bbox.bottom {
                         for x in bbox.left..bbox.right {
@@ -1081,33 +1591,67 @@ fn prepare_background(
                     }
                 }
                 EraseMode::Inpaint => {
-                    // 從四周插值，避免在漸層或雙色背景上留下方塊。
+                    mark_bbox(&mut erased_text, bbox);
                     n2p_image::inpaint_bbox_in_place(
                         &mut image,
                         bbox,
                         n2p_image::InpaintMethod::BackgroundSmooth,
                     );
                 }
-                EraseMode::StrokeMask => {
-                    // 遮罩在文字階段就算好了，這裡只負責修補文字筆畫。
-                    n2p_image::inpaint_mask_in_place(
-                        &mut image,
-                        mask,
-                        n2p_image::InpaintMethod::BackgroundSmooth,
-                    );
-                }
-                EraseMode::Lama => {
-                    let engine = engine_guard.as_mut().and_then(|guard| guard.as_mut());
-                    let mut expanded = mask.clone();
-                    // 光暈可以往文字框外擴，但不要波及旁邊的裝飾圖案。
-                    let limit = expand_bbox(bbox, (*expand_px as i64).min(16) + 2);
-                    expanded.dilate_within(*expand_px, limit);
-                    // 平坦背景：插值填色比生成模型乾淨得多。LaMa 在「一大片
-                    // 純色」上常補出偏暗的雲狀色塊（CH9 第 3 頁實測）。
-                    merge_scaled(&mut erased_text, &expanded);
-                    let engine = if *flat_background { None } else { engine };
-                    match engine {
-                        Some(engine) => {
+                EraseMode::StrokeMask | EraseMode::Lama => {
+                    if container_bg.mad < 8.0 {
+                        // 平坦投影片或純色色帶／標籤：受限膨脹 + 色彩護欄修補，絕不滲色到插畫或被外部漂白。
+                        // 若含有行內螢光條遮罩，且局部取樣被螢光條佔多數而誤判為彩色容器，改以外圍真實底色還原。
+                        let erase_bg = if scaled_hl.is_some() && container_bg.is_colored_container {
+                            container_bg.outer_color
+                        } else {
+                            container_bg.color
+                        };
+                        let colored = container_bg.is_colored_container && scaled_hl.is_none();
+                        let limit = expand_bbox(bbox, (expand_px as i64).min(16) + 2);
+                        let mut expanded = n2p_image::dilate_color_bounded(
+                            mask,
+                            &image,
+                            limit,
+                            expand_px,
+                            erase_bg,
+                            *stroke_color,
+                            colored,
+                        );
+                        if let Some(ref hl) = scaled_hl {
+                            merge_scaled(&mut expanded, hl);
+                        }
+                        merge_scaled(&mut erased_text, &expanded);
+                        n2p_image::inpaint_mask_color_guarded(&mut image, &expanded, erase_bg, 32);
+                    } else {
+                        // 複雜紋理背景（照片／木紋／漫畫）：保守受限膨脹 3..6 px 後交由雲端或 LaMa 修補。
+                        if let Some(ref hl) = scaled_hl {
+                            let hl_bg = if container_bg.is_colored_container {
+                                container_bg.outer_color
+                            } else {
+                                container_bg.color
+                            };
+                            merge_scaled(&mut erased_text, hl);
+                            n2p_image::inpaint_mask_color_guarded(&mut image, hl, hl_bg, 32);
+                        }
+                        let radius = expand_px.clamp(3, 6);
+                        let limit = expand_bbox(bbox, radius as i64 + 2);
+                        let expanded = n2p_image::dilate_color_bounded(
+                            mask,
+                            &image,
+                            limit,
+                            radius,
+                            container_bg.color,
+                            *stroke_color,
+                            container_bg.is_colored_container,
+                        );
+                        merge_scaled(&mut erased_text, &expanded);
+                        if has_custom_inpaint {
+                            merge_scaled(&mut page_complex_mask, &expanded);
+                        } else if options.erase_mode == EraseMode::Lama
+                            && let Some(engine) =
+                                engine_guard.as_mut().and_then(|guard| guard.as_mut())
+                        {
                             if let Err(error) = engine.inpaint_mask(&mut image, &expanded) {
                                 eprintln!("  ! LaMa 修補失敗（{error}），改用插值");
                                 n2p_image::inpaint_mask_in_place(
@@ -1116,16 +1660,41 @@ fn prepare_background(
                                     n2p_image::InpaintMethod::BackgroundSmooth,
                                 );
                             }
+                        } else {
+                            n2p_image::inpaint_mask_in_place(
+                                &mut image,
+                                &expanded,
+                                n2p_image::InpaintMethod::BackgroundSmooth,
+                            );
                         }
-                        None => n2p_image::inpaint_mask_in_place(
-                            &mut image,
-                            &expanded,
-                            // 平坦背景用「逐像素最近背景色」當種子：文字壓在
-                            // 色帶交界時，單一主色會留下比色帶淡的方塊。
-                            n2p_image::InpaintMethod::NearestNeighbour,
-                        ),
                     }
                 }
+            }
+        }
+
+        // 若有頁面級複雜遮罩且設定了雲端生成式修補回呼，整頁一次執行；失敗則優雅回退本地修補。
+        if !page_complex_mask.is_empty()
+            && let Some(hook) = custom_inpaint
+            && let Err(error) = hook(&mut image, &page_complex_mask)
+        {
+            eprintln!("  ! 自訂生成式修補失敗（{error}），改用本地修補");
+            if options.erase_mode == EraseMode::Lama
+                && let Some(engine) = engine_guard.as_mut().and_then(|guard| guard.as_mut())
+            {
+                if let Err(lama_err) = engine.inpaint_mask(&mut image, &page_complex_mask) {
+                    eprintln!("  ! LaMa 修補失敗（{lama_err}），改用插值");
+                    n2p_image::inpaint_mask_in_place(
+                        &mut image,
+                        &page_complex_mask,
+                        n2p_image::InpaintMethod::BackgroundSmooth,
+                    );
+                }
+            } else {
+                n2p_image::inpaint_mask_in_place(
+                    &mut image,
+                    &page_complex_mask,
+                    n2p_image::InpaintMethod::BackgroundSmooth,
+                );
             }
         }
     }
@@ -1138,32 +1707,42 @@ fn prepare_background(
         let grow = ((image.width as f64 * 0.003).round() as u32).max(2);
         erased_text.dilate(env_px("N2P_EXCLUDE_GROW", grow));
         let lama = engine_guard.as_mut().and_then(|guard| guard.as_mut());
-        extract_objects(&mut image, layout.size_pt.0, &erased_text, lama)?
+        extract_objects(
+            &mut image,
+            layout.size_pt.0,
+            &erased_text,
+            lama,
+            options.vectorize_objects,
+        )?
     } else {
         Vec::new()
     };
 
-    let png = image.to_png().map_err(|e| Error::Image(e.to_string()))?;
-    Ok((png, objects))
+    let allow_smart_jpeg = options.background_resolution == BackgroundResolution::FullImage
+        && options.smart_jpeg_background;
+    let (bg_bytes, bg_ext) = elements::encode_background_image(&image, allow_smart_jpeg)?;
+    Ok((bg_bytes, bg_ext, objects))
 }
 
-/// 切出來的一個獨立物件：帶透明度的 PNG 與它在版面座標（pt）的位置。
+/// 切出來的一個獨立物件：帶透明度的 PNG（與選填 SVG 向量圖）及版面座標（pt）。
 struct ExtractedObject {
     png: Vec<u8>,
+    svg: Option<Vec<u8>>,
     /// 版面座標（pt）的 left/top/right/bottom。
     layout_ltrb: [f64; 4],
 }
 
-/// 在（已擦字的）背景上找獨立物件，切成透明 PNG，並把它們從背景擦掉。
+/// 在（已擦字的）背景上找獨立物件，切成反混色透明 PNG（與選填 SVG），並把它們從背景擦掉。
 ///
 /// - 平坦底色頁面：與底色不同的連通區塊（確定性、免模型），擦除時直接填底色。
 /// - 其他頁面：MobileSAM 自動分割（需 `n2p models fetch`），擦除時交給 LaMa。
-///   `erased_text` 用來濾掉文字擦除後的塗抹塊。
+///   `erased_text` 用來濾掉文字擦除後的塗抹塊與已重建卡片。
 fn extract_objects(
     image: &mut RgbImage,
     layout_width_pt: f64,
     erased_text: &Mask,
     lama: Option<&mut n2p_image::Lama>,
+    vectorize_objects: bool,
 ) -> Result<Vec<ExtractedObject>> {
     let flat_color = n2p_image::flat_background_color(image, &n2p_image::ObjectOptions::default());
     let detected: Vec<(BBox, Mask)> = match flat_color {
@@ -1182,8 +1761,10 @@ fn extract_objects(
             }
             match guard.as_mut() {
                 Some(sam) => {
+                    let proposals = n2p_image::propose_foreground_boxes(image, Some(erased_text));
                     let options = n2p_image::sam::SamOptions {
                         exclude: Some(erased_text),
+                        extra_boxes: &proposals,
                         ..n2p_image::sam::SamOptions::default()
                     };
                     sam.segment(image, &options)
@@ -1210,34 +1791,30 @@ fn extract_objects(
     let px_per_layout = image.width as f64 / layout_width_pt;
     let mut extracted = Vec::with_capacity(detected.len());
     let mut union = Mask::new(image.width, image.height);
+    let mut erase_targets: Vec<(BBox, Mask)> = Vec::with_capacity(detected.len());
 
-    for (bbox, mask) in &detected {
-        // 往外留 2 px 邊，alpha 邊緣 1 px 半透明，避免鋸齒。
+    for (raw_bbox, raw_mask) in &detected {
+        // 非平坦背景（SAM 256×144 低解析度上採樣）在切圖前先做全解析度 1px 邊界精修，
+        // 背景擦除仍合併原始 SAM 遮罩（raw ∪ refined）以連同物件外圍柔光一併清乾淨。
+        let (cut_bbox, cut_mask) = if flat_color.is_none() {
+            n2p_image::refine_object_mask(image, raw_mask, *raw_bbox)
+                .unwrap_or_else(|| (*raw_bbox, raw_mask.clone()))
+        } else {
+            (*raw_bbox, raw_mask.clone())
+        };
+
         let pad = 2i64;
-        let crop_box = expand_bbox(*bbox, pad).clamp(image.width as i64, image.height as i64);
-        let (cw, ch) = (crop_box.width() as u32, crop_box.height() as u32);
-        let mut rgba = image::RgbaImage::new(cw, ch);
-        for y in 0..ch {
-            for x in 0..cw {
-                let (sx, sy) = (crop_box.left as u32 + x, crop_box.top as u32 + y);
-                let alpha = if mask.get(sx, sy) {
-                    255
-                } else if touches(mask, sx, sy) {
-                    128
-                } else {
-                    0
-                };
-                let [r, g, b] = image.pixel(sx, sy);
-                rgba.put_pixel(x, y, image::Rgba([r, g, b, alpha]));
-            }
-        }
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(rgba)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(|e| Error::Image(e.to_string()))?;
+        let crop_box = expand_bbox(cut_bbox, pad).clamp(image.width as i64, image.height as i64);
+        let (png, rgba) = n2p_image::rgba_cutout_unmixed(image, &cut_mask, crop_box, flat_color);
+        let svg = if vectorize_objects {
+            n2p_image::trace_rgba_to_svg(&rgba)
+        } else {
+            None
+        };
 
         extracted.push(ExtractedObject {
             png,
+            svg,
             layout_ltrb: [
                 crop_box.left as f64 / px_per_layout,
                 crop_box.top as f64 / px_per_layout,
@@ -1245,51 +1822,96 @@ fn extract_objects(
                 crop_box.bottom as f64 / px_per_layout,
             ],
         });
-        for y in bbox.top as u32..bbox.bottom as u32 {
-            for x in bbox.left as u32..bbox.right as u32 {
-                if mask.get(x, y) {
+
+        let mut combined_mask = raw_mask.clone();
+        for y in cut_bbox.top as u32..cut_bbox.bottom as u32 {
+            for x in cut_bbox.left as u32..cut_bbox.right as u32 {
+                if cut_mask.get(x, y) {
+                    combined_mask.set(x, y, true);
+                }
+            }
+        }
+        let combined_bbox = BBox::new(
+            raw_bbox.left.min(cut_bbox.left),
+            raw_bbox.top.min(cut_bbox.top),
+            raw_bbox.right.max(cut_bbox.right),
+            raw_bbox.bottom.max(cut_bbox.bottom),
+        );
+        for y in combined_bbox.top as u32..combined_bbox.bottom as u32 {
+            for x in combined_bbox.left as u32..combined_bbox.right as u32 {
+                if combined_mask.get(x, y) {
                     union.set(x, y, true);
                 }
             }
         }
+        erase_targets.push((combined_bbox, combined_mask));
     }
 
     // 從背景擦掉。物件的柔邊、光暈與投影比偵測門檻淡，只擦遮罩本身會留下殘影。
-    // - 平坦底色：6 px 就夠，再大會用底色抹掉旁邊的頁框與角飾（CH3 第 9 頁）。
-    // - 其他背景：光暈較寬，6 px 時勾選圖示留下灰色方塊（CH1 第 8 頁）。高解析度
-    //   實測約 35 px 最乾淨，換算成頁寬的 1.2%，預設解析度時約 17 px。
+    // - 平坦底色：6 px 就夠，直接填底色。
+    // - 非平坦背景：縮小膨脹半徑至頁寬 0.35%（5–12 px）。
+    //   只有極平滑小區塊（outer_bg.mad < 4.8 且 <= 140,000 px）逐件用色彩護欄填補；
+    //   其餘紋理／實景／大塊一律交由 LaMa 修補，絕不把多物件聯集成全頁 BackgroundSmooth
+    //   （避免外環取樣為空退回純白或把木紋背景糊成灰霧）。
     let grow = if flat_color.is_some() {
         6
     } else {
-        ((image.width as f64 * 0.012).round() as u32).max(6)
+        ((image.width as f64 * 0.0035).round() as u32).clamp(5, 12)
     };
-    union.dilate(env_px("N2P_OBJECT_GROW", grow));
-    match (flat_color, lama) {
-        // 平坦底色直接填底色：插值填色在大面積上會起一團霧（CH3 第 9 頁羅盤實測）。
-        (Some(color), _) => {
-            for y in 0..image.height {
-                for x in 0..image.width {
-                    if union.get(x, y) {
-                        image.set_pixel(x, y, color);
-                    }
+    let grow = env_px("N2P_OBJECT_GROW", grow);
+    if let Some(color) = flat_color {
+        union.dilate(grow);
+        for y in 0..image.height {
+            for x in 0..image.width {
+                if union.get(x, y) {
+                    image.set_pixel(x, y, color);
                 }
             }
         }
-        (None, Some(engine)) => {
-            if let Err(error) = engine.inpaint_mask(image, &union) {
-                eprintln!("  ! LaMa 修補失敗（{error}），改用插值");
-                n2p_image::inpaint_mask_in_place(
-                    image,
-                    &union,
-                    n2p_image::InpaintMethod::NearestNeighbour,
-                );
+    } else {
+        let mut smooth_small: Vec<(Mask, [u8; 3])> = Vec::new();
+        let mut complex_targets: Vec<(BBox, Mask, [u8; 3])> = Vec::new();
+        let mut complex_union = Mask::new(image.width, image.height);
+
+        for (bbox, mask) in &erase_targets {
+            let outer_bg = elements::sample_box_outer_bg(image, *bbox);
+            let mut obj_mask = mask.clone();
+            obj_mask.dilate(grow);
+            if outer_bg.mad < 4.8 && obj_mask.count() <= 140_000 {
+                smooth_small.push((obj_mask, outer_bg.color));
+            } else {
+                for y in bbox.top as u32..bbox.bottom as u32 {
+                    for x in bbox.left as u32..bbox.right as u32 {
+                        if mask.get(x, y) {
+                            complex_union.set(x, y, true);
+                        }
+                    }
+                }
+                complex_targets.push((*bbox, obj_mask, outer_bg.color));
             }
         }
-        (None, None) => n2p_image::inpaint_mask_in_place(
-            image,
-            &union,
-            n2p_image::InpaintMethod::NearestNeighbour,
-        ),
+
+        for (obj_mask, ref_bg) in &smooth_small {
+            n2p_image::inpaint_mask_color_guarded(image, obj_mask, *ref_bg, 32);
+        }
+        if !complex_union.is_empty() {
+            complex_union.dilate(grow);
+            let lama_ok = match lama {
+                Some(engine) => match engine.inpaint_mask(image, &complex_union) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("  ! LaMa 修補失敗（{error}），改用逐物件色彩護欄修補");
+                        false
+                    }
+                },
+                None => false,
+            };
+            if !lama_ok {
+                for (_, obj_mask, ref_bg) in &complex_targets {
+                    n2p_image::inpaint_mask_color_guarded(image, obj_mask, *ref_bg, 42);
+                }
+            }
+        }
     }
     Ok(extracted)
 }
@@ -1346,24 +1968,6 @@ fn merge_scaled(target: &mut Mask, source: &Mask) {
     }
 }
 
-/// 8 鄰域內有遮罩像素。
-fn touches(mask: &Mask, x: u32, y: u32) -> bool {
-    for dy in -1i64..=1 {
-        for dx in -1i64..=1 {
-            let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-            if nx >= 0
-                && ny >= 0
-                && nx < mask.width as i64
-                && ny < mask.height as i64
-                && mask.get(nx as u32, ny as u32)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// 用 Lanczos3 縮放（對應 Pillow 的 `Image.LANCZOS`）。
 fn resize_to(image: &RgbImage, width: u32, height: u32) -> Result<RgbImage> {
     if image.width == width && image.height == height {
@@ -1414,9 +2018,13 @@ mod tests {
                         spans: vec![Span {
                             text: Some("標題".into()),
                             image_path: None,
+                            ..Default::default()
                         }],
                         bbox: None,
+                        ..Default::default()
                     }],
+                    direction: Default::default(),
+                    font_hint: None,
                 },
                 Block {
                     kind: BlockKind::Text,
@@ -1426,11 +2034,16 @@ mod tests {
                         spans: vec![Span {
                             text: Some("內文".into()),
                             image_path: None,
+                            ..Default::default()
                         }],
                         bbox: None,
+                        ..Default::default()
                     }],
+                    direction: Default::default(),
+                    font_hint: None,
                 },
             ],
+            ..Default::default()
         }
     }
 
@@ -1443,8 +2056,10 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some(block.text.clone()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(BBox::new(0, 0, 336, 50)),
+            ..Default::default()
         }];
         let size = estimate_font_size(&block, 1.0);
         assert!((size - 42.0).abs() <= 1.0, "應約 42 pt，實際 {size}");
@@ -1460,8 +2075,10 @@ mod tests {
                 spans: vec![n2p_layout::Span {
                     text: Some(["第一行", "第二行", "第三行"][i].to_string()),
                     image_path: None,
+                    ..Default::default()
                 }],
                 bbox: Some(BBox::new(0, i as i64 * 60, 150, i as i64 * 60 + 50)),
+                ..Default::default()
             })
             .collect();
         let size = estimate_font_size(&block, 1.0);
@@ -1477,8 +2094,10 @@ mod tests {
                 spans: vec![n2p_layout::Span {
                     text: Some("字".repeat(((right - left) / 20) as usize)),
                     image_path: None,
+                    ..Default::default()
                 }],
                 bbox: Some(BBox::new(left, i as i64 * 24, right, i as i64 * 24 + 20)),
+                ..Default::default()
             })
             .collect();
         block
@@ -1517,8 +2136,10 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some("x".into()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(BBox::new(0, 0, 2, 2)),
+            ..Default::default()
         }];
         let size = estimate_font_size(&block, 1.0);
         assert!(size >= MIN_FONT_SIZE_PT, "實際 {size}");
@@ -1652,6 +2273,7 @@ mod tests {
                 Block::new(BlockKind::Text, BBox::new(10, 10, 100, 40)),
                 Block::new(BlockKind::Image, BBox::new(200, 200, 400, 400)),
             ],
+            ..Default::default()
         };
         let image = RgbImage::filled(1920, 1080, [120, 130, 140]);
         let (deck, report) = build_deck(
@@ -1698,12 +2320,15 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some(block.text.clone()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(text_bbox),
+            ..Default::default()
         }];
         let layout = LayoutPage {
             size_pt: (400.0, 200.0),
             blocks: vec![block],
+            ..Default::default()
         };
         let base = BuildOptions {
             background_resolution: BackgroundResolution::FullImage,
@@ -1803,8 +2428,10 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some("◎".into()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(bullet.bbox),
+            ..Default::default()
         }];
         let mut body = Block::new(BlockKind::Text, BBox::new(200, 100, 380, 140));
         body.text = "差異的根源".into();
@@ -1812,13 +2439,16 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some("差異的根源".into()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(body.bbox),
+            ..Default::default()
         }];
 
         let layout = LayoutPage {
             size_pt: (400.0, 200.0),
             blocks: vec![bullet, body],
+            ..Default::default()
         };
         let mut image = RgbImage::filled(400, 200, [255, 255, 255]);
         // 子彈點位置畫一個紅色圓（模擬原稿的圖示）
@@ -1879,12 +2509,15 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some(block.text.clone()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(block.bbox),
+            ..Default::default()
         }];
         let layout = LayoutPage {
             size_pt: (400.0, 200.0),
             blocks: vec![block],
+            ..Default::default()
         };
         // 幾何要接近真實比例：子彈點約 1 em、間隙約 0.5 em。
         // 這個區塊的 em 粗估為 (400-100)/5 = 60 px。
@@ -1945,12 +2578,15 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some(block.text.clone()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(block.bbox),
+            ..Default::default()
         }];
         let layout = LayoutPage {
             size_pt: (400.0, 200.0),
             blocks: vec![block],
+            ..Default::default()
         };
         let mut image = RgbImage::filled(400, 200, [255, 255, 255]);
         for y in 100..140 {
@@ -2008,12 +2644,15 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some(block.text.clone()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(block.bbox),
+            ..Default::default()
         }];
         let layout = LayoutPage {
             size_pt: (400.0, 200.0),
             blocks: vec![block],
+            ..Default::default()
         };
 
         // 淺色背景 + 只亮一點點的「文字」條紋
@@ -2069,12 +2708,15 @@ mod tests {
             spans: vec![n2p_layout::Span {
                 text: Some(block.text.clone()),
                 image_path: None,
+                ..Default::default()
             }],
             bbox: Some(block.bbox),
+            ..Default::default()
         }];
         let layout = LayoutPage {
             size_pt: (400.0, 200.0),
             blocks: vec![block],
+            ..Default::default()
         };
         // 原圖是頁面的 2 倍
         let background_color = [150u8, 145, 140];
@@ -2146,5 +2788,212 @@ mod tests {
         let bytes = deck.package().part(&media).unwrap();
         let decoded = RgbImage::from_png_bytes(bytes).unwrap();
         assert_eq!((decoded.width, decoded.height), (1920, 1080));
+    }
+
+    #[test]
+    fn vertical_cjk_block_emits_ea_vert_text_box() {
+        let mut block = Block::new(BlockKind::Text, BBox::new(80, 60, 120, 260));
+        block.text = "「直排測試！」".into();
+        block.direction = TextDirection::VerticalEa;
+        block.lines = vec![Line {
+            spans: vec![Span::text_only(block.text.clone())],
+            bbox: Some(block.bbox),
+            ..Default::default()
+        }];
+        let layout = LayoutPage {
+            size_pt: (400.0, 300.0),
+            blocks: vec![block],
+            ..Default::default()
+        };
+        let mut image = RgbImage::filled(400, 300, [250, 250, 250]);
+        draw_glyph_stripes(&mut image, BBox::new(82, 65, 118, 255), [20, 20, 20]);
+
+        let (deck, report) = build_deck(
+            &[PageInput {
+                layout: &layout,
+                image: &image,
+            }],
+            &BuildOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.pages[0].text_boxes, 1);
+        let xml =
+            String::from_utf8(n2p_ooxml::xml::to_bytes(&deck.slide(0).unwrap()).unwrap()).unwrap();
+        assert!(
+            xml.contains("vert=\"eaVert\""),
+            "直排文字框應含 vert=\"eaVert\""
+        );
+    }
+
+    #[test]
+    fn right_aligned_attribution_and_bullets_emit_expected_xml() {
+        let mut bullets = Block::new(BlockKind::Text, BBox::new(60, 80, 420, 180));
+        bullets.text = "• 第一點\n續行內容\n• 第二點".into();
+        bullets.lines = vec![
+            Line {
+                spans: vec![Span::text_only("• 第一點")],
+                bbox: Some(BBox::new(60, 80, 360, 105)),
+                bullet: Some('•'),
+                ..Default::default()
+            },
+            Line {
+                spans: vec![Span::text_only("續行內容")],
+                bbox: Some(BBox::new(85, 112, 320, 137)),
+                is_continuation: true,
+                ..Default::default()
+            },
+            Line {
+                spans: vec![Span::text_only("• 第二點")],
+                bbox: Some(BBox::new(60, 145, 340, 170)),
+                bullet: Some('•'),
+                ..Default::default()
+            },
+        ];
+
+        let mut quote = Block::new(BlockKind::Text, BBox::new(560, 420, 880, 450));
+        quote.text = "—— 某某作者".into();
+        quote.lines = vec![Line {
+            spans: vec![Span::text_only("—— 某某作者")],
+            bbox: Some(quote.bbox),
+            ..Default::default()
+        }];
+
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            blocks: vec![bullets, quote],
+            ..Default::default()
+        };
+        let image = RgbImage::filled(960, 540, [255, 255, 255]);
+        let (deck, report) = build_deck(
+            &[PageInput {
+                layout: &layout,
+                image: &image,
+            }],
+            &BuildOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.pages[0].text_boxes, 2);
+        let xml =
+            String::from_utf8(n2p_ooxml::xml::to_bytes(&deck.slide(0).unwrap()).unwrap()).unwrap();
+        assert!(xml.contains("<a:buChar char=\"•\"/>"), "應輸出原生項目符號");
+        assert!(xml.contains("<a:br/>"), "續行應在同一段落以 <a:br/> 分隔");
+        assert!(xml.contains("algn=\"r\""), "右下署名應靠右對齊");
+        assert!(!xml.contains("• 第一點"), "行首圓點不應與 buChar 重複");
+    }
+
+    #[test]
+    fn inline_highlight_emits_highlight_xml_and_erases_yellow_bar() {
+        let mut block = Block::new(BlockKind::Text, BBox::new(60, 100, 340, 140));
+        block.text = "普通重點詞語".into();
+        block.lines = vec![Line {
+            spans: vec![
+                Span {
+                    text: Some("普通".into()),
+                    bbox: Some(BBox::new(60, 100, 140, 140)),
+                    ..Default::default()
+                },
+                Span {
+                    text: Some("重點".into()),
+                    bbox: Some(BBox::new(140, 100, 240, 140)),
+                    highlight: Some([255, 240, 80]),
+                    ..Default::default()
+                },
+                Span {
+                    text: Some("詞語".into()),
+                    bbox: Some(BBox::new(240, 100, 340, 140)),
+                    ..Default::default()
+                },
+            ],
+            bbox: Some(block.bbox),
+            ..Default::default()
+        }];
+
+        let mut image = RgbImage::filled(400, 200, [255, 255, 255]);
+        // 在中間畫黃色螢光條 + 黑色文字條紋
+        for y in 100..140 {
+            for x in 140..240 {
+                image.set_pixel(x, y, [255, 240, 80]);
+            }
+        }
+        draw_glyph_stripes(&mut image, BBox::new(65, 105, 335, 135), [20, 20, 20]);
+
+        let layout = LayoutPage {
+            size_pt: (400.0, 200.0),
+            blocks: vec![block],
+            ..Default::default()
+        };
+        let options = BuildOptions {
+            background_resolution: BackgroundResolution::FullImage,
+            ..Default::default()
+        };
+        let (deck, _) = build_deck(
+            &[PageInput {
+                layout: &layout,
+                image: &image,
+            }],
+            &options,
+        )
+        .unwrap();
+
+        let xml =
+            String::from_utf8(n2p_ooxml::xml::to_bytes(&deck.slide(0).unwrap()).unwrap()).unwrap();
+        assert!(xml.contains("<a:highlight>"), "應輸出行內螢光標記");
+
+        let media = deck
+            .package()
+            .part_names()
+            .find(|p| p.starts_with("ppt/media/"))
+            .unwrap()
+            .to_owned();
+        let bg = RgbImage::from_png_bytes(deck.package().part(&media).unwrap()).unwrap();
+        let p = bg.pixel(190, 120);
+        assert!(p[2] > 220, "黃色螢光條應被從背景抹除回白色，實際 {p:?}");
+    }
+
+    #[test]
+    fn custom_inpaint_hook_runs_for_textured_background() {
+        let mut block = Block::new(BlockKind::Text, BBox::new(80, 60, 320, 120));
+        block.text = "紋理背景文字".into();
+        block.lines = vec![Line {
+            spans: vec![Span::text_only(block.text.clone())],
+            bbox: Some(block.bbox),
+            ..Default::default()
+        }];
+        let layout = LayoutPage {
+            size_pt: (400.0, 200.0),
+            blocks: vec![block],
+            ..Default::default()
+        };
+        // 多色階雜訊紋理背景（mad >= 8.0）+ 深色筆畫
+        let mut image = RgbImage::filled(400, 200, [140, 140, 140]);
+        for y in 0..200u32 {
+            for x in 0..400u32 {
+                let v = (80 + ((x * 17 + y * 31) % 120)) as u8;
+                image.set_pixel(x, y, [v, v, v]);
+            }
+        }
+        draw_glyph_stripes(&mut image, BBox::new(85, 65, 315, 115), [10, 10, 10]);
+
+        let mut called = 0usize;
+        let mut hook = |_img: &mut RgbImage, mask: &Mask| -> Result<()> {
+            assert!(!mask.is_empty());
+            called += 1;
+            Ok(())
+        };
+        let options = BuildOptions {
+            background_resolution: BackgroundResolution::FullImage,
+            ..Default::default()
+        };
+        build_deck_with_hooks(
+            &[PageInput {
+                layout: &layout,
+                image: &image,
+            }],
+            &options,
+            &mut |_| true,
+            Some(&mut hook),
+        )
+        .unwrap();
+        assert_eq!(called, 1, "複雜紋理頁面應整頁呼叫一次自訂修補回呼");
     }
 }

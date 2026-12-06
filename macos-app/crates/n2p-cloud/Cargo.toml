@@ -1,0 +1,16 @@
+[package]
+name = "n2p-cloud"
+description = "選配 BYOK Gemini 雲端語意校對與遮罩合成修補引擎（純 Rust + 系統 curl）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+n2p-core = { path = "../n2p-core" }
+n2p-vision = { path = "../n2p-vision" }
+n2p-image = { path = "../n2p-image" }

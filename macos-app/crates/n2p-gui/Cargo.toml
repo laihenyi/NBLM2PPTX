@@ -7,8 +7,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+default = ["cloud"]
+# 選配 Gemini 雲端極致模式（僅非 App Store 建置會啟用 UI 與連線）
+cloud = ["dep:n2p-cloud", "n2p-pipeline/cloud"]
 # Mac App Store 版：App Sandbox 下輸出只能存到使用者在面板選的資料夾，
-# 並忽略所有 N2P_* 開發用環境變數。
+# 並忽略所有 N2P_* 開發用環境變數，同時完全停用雲端極致模式 UI 與上傳。
 appstore = []
 # 只給 package-macos-app.sh --sandbox-test：沙盒行為同 appstore，但保留 N2P_* 除錯掛鉤，
 # 讓沙盒版也能自動化實測。不可用於上傳的建置。
@@ -21,10 +24,19 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.15"
+n2p-build = { path = "../n2p-build" }
+n2p-cloud = { path = "../n2p-cloud", optional = true }
+n2p-core = { path = "../n2p-core" }
+n2p-image = { path = "../n2p-image" }
+n2p-pipeline = { path = "../n2p-pipeline", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = ["NSArray", "NSFileManager", "NSProcessInfo", "NSString", "NSURL"] }
 objc2-app-kit = { workspace = true, features = ["NSWorkspace"] }
-n2p-build = { path = "../n2p-build" }
-n2p-core = { path = "../n2p-core" }
-n2p-image = { path = "../n2p-image" }
-n2p-pipeline = { path = "../n2p-pipeline" }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+png.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = ["Win32_System_Power"] }

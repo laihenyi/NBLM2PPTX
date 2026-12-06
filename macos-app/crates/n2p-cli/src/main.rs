@@ -24,7 +24,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// 把 PDF 轉成可編輯的 PPTX
-    Convert(ConvertArgs),
+    Convert(Box<ConvertArgs>),
     /// 顯示 PDF 的頁數與頁面尺寸
     Info(InfoArgs),
     /// 列出可用的去水印方法
@@ -98,7 +98,7 @@ struct ConvertArgs {
     output: Option<PathBuf>,
 
     /// 點陣化 DPI
-    #[arg(long, default_value_t = 150.0)]
+    #[arg(long, default_value_t = 225.0)]
     dpi: f64,
 
     /// 不去除 NotebookLM 水印
@@ -145,6 +145,30 @@ struct ConvertArgs {
     /// 攝影或漸層背景需先 `n2p models fetch` 取得 SAM 模型
     #[arg(long)]
     extract_objects: bool,
+
+    /// 停用物件 SVG 向量化（改以純透明 PNG 內嵌）
+    #[arg(long)]
+    no_vectorize: bool,
+
+    /// 停用原生 UI 卡片群組與原生表格偵測重建
+    #[arg(long)]
+    no_containers: bool,
+
+    /// 啟用 Gemini 雲端語意精修（校對錯字、補齊直書與表格；需自備 API key）
+    #[arg(long)]
+    cloud_refine: bool,
+
+    /// 複雜背景啟用 Gemini 遮罩合成式局部無痕去字（需自備 API key）
+    #[arg(long)]
+    cloud_inpaint: bool,
+
+    /// Gemini API key（未提供時自動讀取環境變數 `GEMINI_API_KEY` 或本機已儲存金鑰）
+    #[arg(long, value_name = "KEY")]
+    gemini_key: Option<String>,
+
+    /// Gemini 語意精修模型名稱
+    #[arg(long, value_name = "MODEL", default_value = "gemini-2.5-flash")]
+    gemini_model: String,
 
     /// 背景保留完整點陣化解析度（檔案較大但較清晰）
     #[arg(long)]
@@ -193,7 +217,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
-        Command::Convert(args) => convert(args),
+        Command::Convert(args) => convert(*args),
         Command::Info(args) => info(args),
         Command::Methods => {
             methods();
@@ -278,6 +302,32 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         }
     };
 
+    let cloud = if args.cloud_refine || args.cloud_inpaint {
+        let key = args
+            .gemini_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| {
+                std::env::var("GEMINI_API_KEY")
+                    .ok()
+                    .filter(|k| !k.trim().is_empty())
+            })
+            .or_else(n2p_cloud::load_saved_key)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "啟用 `--cloud-refine` / `--cloud-inpaint` 需要 `--gemini-key <KEY>` 或設定環境變數 `GEMINI_API_KEY`"
+                )
+            })?;
+        let mut cfg = n2p_cloud::CloudConfig::new(key);
+        if !args.gemini_model.trim().is_empty() {
+            cfg.text_model = args.gemini_model.trim().to_owned();
+        }
+        cfg.use_generative_inpaint = args.cloud_inpaint;
+        Some(cfg)
+    } else {
+        None
+    };
+
     let options = ConvertOptions {
         dpi: args.dpi,
         inpaint: !args.no_inpaint,
@@ -290,6 +340,8 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
             widescreen: args.widescreen,
             text_autofit: args.autofit,
             extract_objects: args.extract_objects,
+            vectorize_objects: !args.no_vectorize,
+            extract_containers: !args.no_containers,
             text_mode: match args.text_mode {
                 TextModeArg::Erase => n2p_build::TextMode::Erase,
                 TextModeArg::Cover => n2p_build::TextMode::Cover,
@@ -324,6 +376,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
             .map(n2p_pipeline::parse_page_range)
             .transpose()?,
         work_dir: args.work_dir.clone(),
+        cloud,
     };
 
     println!("來源：{}", args.input.display());

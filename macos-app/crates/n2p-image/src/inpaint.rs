@@ -526,6 +526,150 @@ pub fn nearest_neighbour(
     out
 }
 
+/// 色彩護欄修補（就地修改 `image`）：只接受與 `ref_bg` 歐氏距離 `<= tolerance` 的未遮罩像素作為種子，
+/// 並以同樣的色彩護欄執行溫和拉普拉斯平滑。
+///
+/// 數學保證：遮罩內所有填補像素皆落在 `{p | dist(p, ref_bg) <= tolerance}` 的凸包內，
+/// 徹底杜絕相鄰深色插畫（如人物黑髮）滲色，或黃色色帶修補被外部白底漂白。
+pub fn inpaint_mask_color_guarded(
+    image: &mut RgbImage,
+    mask: &Mask,
+    ref_bg: [u8; 3],
+    tolerance: u8,
+) {
+    let Some(bbox) = mask.padded_bbox(4) else {
+        return;
+    };
+    let mut region = Region::extract(image, bbox);
+    let region_mask = mask_in_region(mask, bbox);
+    let ref_f = [ref_bg[0] as f32, ref_bg[1] as f32, ref_bg[2] as f32];
+    let tol_sq = (tolerance as f32) * (tolerance as f32);
+
+    let acceptable = |pixel: &[f32; 3]| -> bool {
+        let dr = pixel[0] - ref_f[0];
+        let dg = pixel[1] - ref_f[1];
+        let db = pixel[2] - ref_f[2];
+        dr * dr + dg * dg + db * db <= tol_sq
+    };
+
+    // 只有「未遮罩且在色彩護欄內」的像素才是合法種子
+    let mut valid_seed: Vec<bool> = region_mask
+        .iter()
+        .enumerate()
+        .map(|(idx, inside)| !*inside && acceptable(&region.data[idx]))
+        .collect();
+    let mut known = valid_seed.clone();
+
+    let mut pending: Vec<usize> = (0..region_mask.len())
+        .filter(|index| region_mask[*index])
+        .collect();
+
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        let mut filled = Vec::new();
+        for &index in &pending {
+            let (x, y) = region.coords(index);
+            let mut sum = [0.0f32; 3];
+            let mut count = 0u32;
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx < 0 || ny < 0 || nx >= region.width as i64 || ny >= region.height as i64 {
+                    continue;
+                }
+                let neighbour = region.index(nx as usize, ny as usize);
+                if known[neighbour] {
+                    let px = region.data[neighbour];
+                    sum[0] += px[0];
+                    sum[1] += px[1];
+                    sum[2] += px[2];
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let c = count as f32;
+                filled.push((index, [sum[0] / c, sum[1] / c, sum[2] / c]));
+            } else {
+                next.push(index);
+            }
+        }
+        if filled.is_empty() {
+            // 剩餘無法接觸任何合法種子的遮罩像素，直接填入 ref_bg
+            for &index in &pending {
+                region.data[index] = ref_f;
+                known[index] = true;
+            }
+            break;
+        }
+        for (index, pixel) in filled {
+            region.data[index] = pixel;
+            known[index] = true;
+        }
+        pending = next;
+    }
+
+    // 溫和拉普拉斯平滑：只與遮罩內像素或合法未遮罩種子平均，絕不讓非法鄰居滲入
+    for (idx, inside) in region_mask.iter().enumerate() {
+        if *inside {
+            valid_seed[idx] = true;
+        }
+    }
+    const SMOOTH_ITERS: usize = 20;
+    if region.width >= 3 && region.height >= 3 {
+        let mut scratch = region.data.clone();
+        for _ in 0..SMOOTH_ITERS {
+            scratch.copy_from_slice(&region.data);
+            for y in 0..region.height {
+                for x in 0..region.width {
+                    let idx = region.index(x, y);
+                    if !region_mask[idx] {
+                        continue;
+                    }
+                    let mut sum = [0.0f32; 3];
+                    let mut count = 0u32;
+                    for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                        let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                        if nx < 0
+                            || ny < 0
+                            || nx >= region.width as i64
+                            || ny >= region.height as i64
+                        {
+                            continue;
+                        }
+                        let nidx = region.index(nx as usize, ny as usize);
+                        if valid_seed[nidx] {
+                            let px = region.data[nidx];
+                            sum[0] += px[0];
+                            sum[1] += px[1];
+                            sum[2] += px[2];
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        let c = count as f32;
+                        scratch[idx] = [sum[0] / c, sum[1] / c, sum[2] / c];
+                    }
+                }
+            }
+            std::mem::swap(&mut region.data, &mut scratch);
+        }
+    }
+
+    for (index, inside) in region_mask.iter().enumerate() {
+        if *inside {
+            let (x, y) = region.coords(index);
+            image.set_pixel(
+                bbox.left as u32 + x as u32,
+                bbox.top as u32 + y as u32,
+                [
+                    region.data[index][0].round().clamp(0.0, 255.0) as u8,
+                    region.data[index][1].round().clamp(0.0, 255.0) as u8,
+                    region.data[index][2].round().clamp(0.0, 255.0) as u8,
+                ],
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

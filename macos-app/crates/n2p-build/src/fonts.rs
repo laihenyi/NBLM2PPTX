@@ -40,13 +40,32 @@ pub const CANDIDATES: &[(&str, &[&str])] = &[
         &["sourcehansanstc", "sourcehansanstr", "sourcehansans-tw"],
     ),
     ("PingFang TC", &["pingfang"]),
-    ("Microsoft JhengHei", &["jhenghei"]),
+    ("Microsoft JhengHei", &["jhenghei", "msjh"]),
     ("Heiti TC", &["stheiti", "heiti"]),
     ("LiHei Pro", &["lihei"]),
+    ("Microsoft YaHei", &["msyh", "yahei"]),
+    ("Yu Gothic", &["yugoth"]),
 ];
 
-/// 標準字型目錄（依 macOS 慣例）。
+/// 標準字型目錄（依平台慣例）。
 fn font_dirs() -> Vec<PathBuf> {
+    if cfg!(target_os = "windows") {
+        let mut dirs = Vec::new();
+        let sys_fonts = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("Fonts"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+        dirs.push(sys_fonts);
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+        return dirs;
+    }
     let mut dirs = vec![
         PathBuf::from("/System/Library/Fonts"),
         PathBuf::from("/System/Library/Fonts/Supplemental"),

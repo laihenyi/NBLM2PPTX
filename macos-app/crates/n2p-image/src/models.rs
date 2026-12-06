@@ -56,8 +56,7 @@ impl ModelFile {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        // 寫死路徑：從 Finder 啟動的 app 只有最小的 PATH
-        let mut command = std::process::Command::new("/usr/bin/curl");
+        let mut command = curl_command(progress_bar);
         command.args(["-L", "--fail", "-C", "-", "-o"]);
         command.arg(&self.path).arg(self.url);
         command.arg(if progress_bar {
@@ -83,6 +82,38 @@ impl ModelFile {
 }
 
 /// 全部模型（LaMa、SAM encoder、SAM decoder）。無法判斷快取目錄時回傳錯誤。
+fn curl_command(progress_bar: bool) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = progress_bar;
+        // 寫死路徑：從 Finder 啟動的 app 只有最小的 PATH
+        std::process::Command::new("/usr/bin/curl")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_curl = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("System32").join("curl.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\curl.exe"));
+        let mut cmd = if system_curl.is_file() {
+            std::process::Command::new(system_curl)
+        } else {
+            std::process::Command::new("curl.exe")
+        };
+        if !progress_bar {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = progress_bar;
+        std::process::Command::new("curl")
+    }
+}
+
 pub fn manifest() -> Result<Vec<ModelFile>, String> {
     let lama_path =
         crate::lama::default_model_path().ok_or("無法判斷快取目錄（請設定 N2P_LAMA_MODEL）")?;

@@ -5,34 +5,48 @@
 [![GitHub forks](https://img.shields.io/github/forks/laihenyi/NBLM2PPTX)](https://github.com/laihenyi/NBLM2PPTX/network/members)
 [![GitHub issues](https://img.shields.io/github/issues/laihenyi/NBLM2PPTX)](https://github.com/laihenyi/NBLM2PPTX/issues)
 
-將 NotebookLM 產出的 PDF 轉換成**底圖與文字分離**的 PPTX 簡報檔案。
+將 NotebookLM 產出的 PDF 轉換成**底圖、原生形狀／表格與可編輯文字分離**的 PPTX 簡報檔案。
 
-> ✨ **更新 (2026-10-21)**: macOS 原生版 NBLM2PPTX v0.1.1 發布——在 Mac 本機把 PDF 轉成可編輯 PPTX，不需要 API key，已通過 Apple 公證。詳見下方「macOS 原生版」。
+> ✨ **更新 (2026-12-07)**: **NBLM2PPTX v0.2.0** 發布——全面升級富文本（多色、螢光筆、粗體、直排中文）、原生可編輯卡片與表格、1px 貼邊物件切出與 SVG 向量化，並正式新增 **Windows x64 原生離線版**。詳見下方說明。
 
 [English](README.md) | [简体中文](README-zh-CN.md) | [日本語](README-ja.md) | [Español](README-es.md) | [Français](README-fr.md)
 
-## macOS 原生版（離線，Rust）
+## 原生桌面版（macOS & Windows，離線 Rust）
 
-**NBLM2PPTX for macOS** 是在 Mac 本機執行的原生 App：不需要 API key，檔案不上傳。原始碼在 [`macos-app/`](macos-app/)。
+**NBLM2PPTX** 是在本機執行的原生桌面 App：預設不需要 API key，檔案不上傳。原始碼在 [`macos-app/`](macos-app/)。
 
-- **下載**：[Releases 頁面](https://github.com/laihenyi/NBLM2PPTX/releases/tag/n2p-rs-v0.1.1)（`NotebookLM2PPT-notarized.zip`）
-- **OCR**：macOS 內建 Vision（裝置端）
-- **去字**：只擦文字筆畫；有紋理的背景由 LaMa 在 GPU（CoreML）上重建
-- **物件切出（實驗性）**：圖示、插圖變成可移動的圖片（MobileSAM）
-- **App**：拖放式圖形介面，Developer ID 簽章並通過 Apple 公證；模型（約 253 MB）在第一次開啟時下載
-- **需求**：Apple Silicon；GPU 推論需 macOS 12 以上
+- **下載（v0.2.0）**：
+  - **macOS**：[Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) 或 [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-notarized.zip`，Developer ID 簽章並通過 Apple 公證）
+  - **Windows (x64)**：[GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-windows-x64.zip`，內含圖形介面 `NBLM2PPTX.exe` 與命令列 `n2p.exe`）
+- **離線 OCR**：macOS 使用內建 Apple Vision；Windows 使用內建 `Windows.Media.Ocr`（皆支援多欄閱讀順序與直排中文補辨識）
+- **富文本與排版**：保留多色文字、螢光筆標記色（`<a:highlight>`）、筆畫粗體偵測、項目符號縮排與段落對齊
+- **原生形狀與表格**：自動偵測框線卡片與格線表格，轉為 PowerPoint 原生圓角形狀與可編輯 `<a:tbl>` 表格
+- **去字與去浮水印**：只擦文字筆畫與浮水印；平坦背景平滑還原，有紋理背景交給本機 LaMa 模型重建（macOS 支援 CoreML GPU 加速）
+- **物件切出與向量化**：結合連通元件與 MobileSAM 框提示加上 1px 全解析度貼邊收斂，切出可移動圖片；扁平色塊圖示自動同時嵌入無損 SVG 與相容 PNG
+- **選配雲端極致模式（BYOK，僅獨立下載版／CLI）**：預設 100% 離線；可在「進階設定」選填個人 Gemini API Key 啟用語意校對或複雜背景生成式修補（Mac App Store 沙盒版完全不含雲端選項）
+- **系統需求**：
+  - macOS：Apple Silicon；macOS 12 以上支援 GPU 加速；首次啟動下載模型（約 253 MB）
+  - Windows：Windows 10 (1803+) / Windows 11 (64-bit)，需安裝系統中文或英文 OCR 語言套件；首次啟動下載模型（約 253 MB，存於 `%LOCALAPPDATA%\n2p`）
 
 建置、命令列用法與設計筆記見 [`macos-app/README.md`](macos-app/README.md)；第三方授權見 [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md)。
 
 ### 前後比較（標準版）
 
-| 原稿（NotebookLM PDF） | 輸出（可編輯 PPTX，macOS App） |
+| 原稿（NotebookLM PDF） | 輸出（可編輯 PPTX，原生 App） |
 |:---:|:---:|
 | <img src="assets/demo-after.png" width="400"> | <img src="assets/demo-native-v0.1.1-alpha6.jpg" width="400"> |
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
-> 文字變成可編輯的文字框；插圖留在背景，NotebookLM 浮水印已移除（輸出以 LibreOffice 渲染）。
-> 圖中可見的現有限制：螢光標記色不保留、粗體偶爾遺失、OCR 偶有錯字。
+> 文字變成可編輯的文字框，插圖與背景乾淨分離，NotebookLM 浮水印自動移除（上圖為 v0.1.1 基準截圖；v0.2.0 起已進一步支援螢光筆標記、粗體、直排中文與原生卡片／表格）。
+
+### v0.2.0（2026-12-07）
+
+- **新增 Windows x64 原生版**：支援 Windows 10/11 內建 `Windows.Media.Ocr` 離線文字辨識、原生字型偵測（`Microsoft JhengHei`／`Noto Sans TC`）、防休眠與單檔解壓即用的 `NBLM2PPTX.exe` / `n2p.exe`
+- **富文本深度還原**：支援多色文字、螢光筆標記色（`<a:highlight>`）、筆畫粗體偵測、項目符號縮排、多欄閱讀順序與直排中文（`eaVert`，含漫畫氣泡自動偵測）
+- **原生 PowerPoint 卡片與表格**：自動辨識框線卡片與格線表格，轉為可直接修改底色、邊框與儲存格的原生 OOXML 形狀與表格
+- **物件切出全面升級**：以背景前景分析搭配 MobileSAM 框提示與 1px 全解析度邊界收斂，大幅減少光暈白邊與複雜場景誤切；扁平圖示自動雙軌嵌入無損 SVG + PNG
+- **零殘影智慧去字與去浮水印**：修正大面積遮罩白邊與深色背景殘留
+- **選配 BYOK 雲端極致模式**（僅獨立下載版／CLI）：可自備 Gemini API Key 進行語意精修與生成式背景修補
 
 ### v0.1.1（2026-10-21）
 

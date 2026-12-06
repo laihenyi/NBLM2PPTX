@@ -1,0 +1,390 @@
+//! 透過系統 `/usr/bin/curl` 呼叫 Gemini REST API。
+//!
+//! 安全性設計：
+//! - API key 透過 `0o600` 暫存 curl config 檔（`--config`）以 `x-goog-api-key` 標頭傳遞，
+//!   絕不放進 URL 查詢參數或命令列引數（`ps` 看不到金鑰）。
+//! - 所有暫存檔皆以 RAII `Drop` guard 管理，函式結束或 panic 時立即清除。
+//! - 所有錯誤訊息都會移除 `api_key` 字串，防止金鑰外洩。
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::{Error, Result};
+
+const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+const MAX_RETRIES: usize = 3;
+const CONNECT_TIMEOUT_SECS: &str = "20";
+const MAX_TIME_SECS: &str = "180";
+
+fn curl_command() -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/curl")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_curl = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("System32").join("curl.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\curl.exe"));
+        let mut cmd = if system_curl.is_file() {
+            Command::new(system_curl)
+        } else {
+            Command::new("curl.exe")
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Command::new("curl")
+    }
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 具備 `0o600` 權限與 `Drop` 自動清除的暫存檔。
+pub(crate) struct PrivateTempFile {
+    path: PathBuf,
+}
+
+impl PrivateTempFile {
+    /// 在系統暫存目錄建立獨佔且權限為 `0o600` 的檔案並寫入內容。
+    pub(crate) fn create_with_bytes(prefix: &str, bytes: &[u8]) -> Result<Self> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("n2p-cloud-{prefix}-{pid}-{nanos}-{seq}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    let guard = Self { path };
+                    if !bytes.is_empty() {
+                        file.write_all(bytes)?;
+                    }
+                    file.flush()?;
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(Error::Io(err)),
+            }
+        }
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "無法建立唯一暫存檔",
+        )))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub(crate) fn validate_model_name(model: &str) -> Result<&str> {
+    let trimmed = model.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Error::InvalidModelName(trimmed.to_owned()));
+    }
+    Ok(trimmed)
+}
+
+/// 產生 curl `--config` 內容（以標頭傳遞金鑰，避免出現在 URL 與 `ps` 引數中）。
+pub(crate) fn format_curl_config(api_key: &str) -> Result<String> {
+    if api_key.is_empty() {
+        return Err(Error::MissingApiKey);
+    }
+    if api_key.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(Error::InvalidApiKey("不可包含換行或空字元".into()));
+    }
+    let escaped = escape_curl_quoted(api_key);
+    Ok(format!(
+        "header = \"x-goog-api-key: {escaped}\"\nheader = \"Content-Type: application/json\"\n"
+    ))
+}
+
+fn escape_curl_quoted(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn redact_secret(text: &str, api_key: &str) -> String {
+    if api_key.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(api_key, "***")
+    }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
+}
+
+/// 向 Gemini `generateContent` 端點發送 POST JSON 請求，遇 HTTP 429 / 5xx 自動指數退避重試（最多 3 次）。
+pub(crate) fn post_gemini_json(model: &str, api_key: &str, body: &Value) -> Result<Value> {
+    let model = validate_model_name(model)?;
+    let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
+    let curl_cfg_text = format_curl_config(api_key)?;
+    let body_bytes = serde_json::to_vec(body)?;
+
+    // 所有暫存檔由 RAII guard 管理，結束時立刻刪除。
+    let cfg_file = PrivateTempFile::create_with_bytes("cfg", curl_cfg_text.as_bytes())?;
+    let req_file = PrivateTempFile::create_with_bytes("req", &body_bytes)?;
+    let resp_file = PrivateTempFile::create_with_bytes("resp", &[])?;
+
+    retry_with_backoff(MAX_RETRIES, std::thread::sleep, || {
+        execute_once(
+            &url,
+            cfg_file.path(),
+            req_file.path(),
+            resp_file.path(),
+            api_key,
+        )
+    })
+}
+
+fn execute_once(
+    url: &str,
+    cfg_path: &Path,
+    req_path: &Path,
+    resp_path: &Path,
+    api_key: &str,
+) -> Result<Value> {
+    let mut cmd = curl_command();
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--connect-timeout",
+        CONNECT_TIMEOUT_SECS,
+        "--max-time",
+        MAX_TIME_SECS,
+        "--config",
+    ])
+    .arg(cfg_path)
+    .args(["-X", "POST", "--data-binary"])
+    .arg(format!("@{}", req_path.display()))
+    .arg("-o")
+    .arg(resp_path)
+    .args(["-w", "%{http_code}"])
+    .arg(url);
+
+    let output = cmd
+        .output()
+        .map_err(|e| Error::CurlExec(redact_secret(&e.to_string(), api_key)))?;
+
+    let status_text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let http_status: u16 = status_text.parse().unwrap_or(0);
+
+    if !output.status.success() && http_status == 0 {
+        let stderr = redact_secret(String::from_utf8_lossy(&output.stderr).trim(), api_key);
+        return Err(Error::CurlExec(format!(
+            "curl 結束碼 {:?}：{}",
+            output.status.code(),
+            stderr
+        )));
+    }
+
+    let resp_bytes = fs::read(resp_path)?;
+    if !(200..300).contains(&http_status) {
+        let snippet = extract_error_message(&resp_bytes, api_key);
+        return Err(Error::HttpStatus {
+            status: http_status,
+            message: snippet,
+        });
+    }
+
+    serde_json::from_slice(&resp_bytes).map_err(Error::Json)
+}
+
+fn extract_error_message(resp_bytes: &[u8], api_key: &str) -> String {
+    if let Ok(val) = serde_json::from_slice::<Value>(resp_bytes) {
+        if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
+            return redact_secret(msg, api_key);
+        }
+    }
+    let raw = String::from_utf8_lossy(resp_bytes);
+    let trimmed = raw.trim();
+    let truncated: String = trimmed.chars().take(400).collect();
+    redact_secret(&truncated, api_key)
+}
+
+fn retry_with_backoff<T, F, S>(max_retries: usize, mut sleep_fn: S, mut op: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+    S: FnMut(Duration),
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(Error::HttpStatus { status, message })
+                if is_retryable_status(status) && attempt < max_retries =>
+            {
+                let _ = message;
+                let backoff = Duration::from_secs(1u64 << attempt);
+                sleep_fn(backoff);
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curl_config_passes_header_and_escapes_quotes() {
+        let cfg = format_curl_config(r#"key\"with\slash"#).unwrap();
+        assert!(cfg.contains("header = \"x-goog-api-key: key\\\\\\\"with\\\\slash\""));
+        assert!(cfg.contains("header = \"Content-Type: application/json\""));
+    }
+
+    #[test]
+    fn temp_file_is_0600_and_deleted_on_drop() {
+        let path_copy: PathBuf;
+        {
+            let tmp = PrivateTempFile::create_with_bytes("sec", b"secret-content").unwrap();
+            path_copy = tmp.path().to_path_buf();
+            assert!(path_copy.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&path_copy).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+        assert!(
+            !path_copy.exists(),
+            "RAII guard must remove temp file on drop"
+        );
+    }
+
+    #[test]
+    fn retry_with_backoff_retries_429_and_5xx_then_succeeds() {
+        let mut sleeps = Vec::new();
+        let mut calls = 0usize;
+        let res = retry_with_backoff(
+            3,
+            |d| sleeps.push(d),
+            || {
+                calls += 1;
+                match calls {
+                    1 => Err(Error::HttpStatus {
+                        status: 429,
+                        message: "rate limited".into(),
+                    }),
+                    2 => Err(Error::HttpStatus {
+                        status: 503,
+                        message: "unavailable".into(),
+                    }),
+                    _ => Ok("ok"),
+                }
+            },
+        );
+        assert_eq!(res.unwrap(), "ok");
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, vec![Duration::from_secs(1), Duration::from_secs(2)]);
+    }
+
+    #[test]
+    fn retry_does_not_retry_400_and_stops_after_max_retries() {
+        let mut sleeps = Vec::new();
+        let mut calls = 0usize;
+        let err = retry_with_backoff(
+            3,
+            |d| sleeps.push(d),
+            || {
+                calls += 1;
+                Err::<(), _>(Error::HttpStatus {
+                    status: 400,
+                    message: "bad request".into(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::HttpStatus { status: 400, .. }));
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+
+        let mut sleeps_500 = Vec::new();
+        let mut calls_500 = 0usize;
+        let err = retry_with_backoff(
+            3,
+            |d| sleeps_500.push(d),
+            || {
+                calls_500 += 1;
+                Err::<(), _>(Error::HttpStatus {
+                    status: 500,
+                    message: "internal".into(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::HttpStatus { status: 500, .. }));
+        assert_eq!(calls_500, 4);
+        assert_eq!(
+            sleeps_500,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_name_validation_blocks_url_injection() {
+        assert!(validate_model_name("gemini-2.5-flash").is_ok());
+        assert!(validate_model_name("gemini-2.5-flash-image").is_ok());
+        assert!(validate_model_name("gemini-2.5-flash?key=leak").is_err());
+        assert!(validate_model_name("../other").is_err());
+        assert!(validate_model_name("").is_err());
+    }
+
+    #[test]
+    fn error_extraction_redacts_api_key() {
+        let secret = "AIzaSecretToken999";
+        let payload = format!(r#"{{"error": {{"message": "bad key {secret}"}}}}"#);
+        let msg = extract_error_message(payload.as_bytes(), secret);
+        assert!(!msg.contains(secret));
+        assert!(msg.contains("***"));
+    }
+}

@@ -150,6 +150,16 @@ pub struct Settings {
     /// 頁碼範圍，例如 `1-3,5`；空白表示全部。
     pub pages: String,
     pub widescreen: bool,
+    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    pub cloud_refine: bool,
+    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    pub cloud_inpaint: bool,
+    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    pub gemini_api_key: String,
+    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    pub remember_api_key: bool,
+    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    pub gemini_model: String,
 }
 
 impl Default for Settings {
@@ -158,6 +168,30 @@ impl Default for Settings {
             high_res_background: true,
             pages: String::new(),
             widescreen: false,
+            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+            cloud_refine: false,
+            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+            cloud_inpaint: false,
+            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+            gemini_api_key: String::new(),
+            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+            remember_api_key: false,
+            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+            gemini_model: n2p_cloud::DEFAULT_TEXT_MODEL.to_owned(),
+        }
+    }
+}
+
+impl Settings {
+    /// 是否已啟用雲端極致模式但尚未填寫 API Key。
+    pub fn cloud_missing_key(&self) -> bool {
+        #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+        {
+            (self.cloud_refine || self.cloud_inpaint) && self.gemini_api_key.trim().is_empty()
+        }
+        #[cfg(not(all(feature = "cloud", not(feature = "appstore"))))]
+        {
+            false
         }
     }
 }
@@ -190,6 +224,22 @@ pub fn convert_options(
     } else {
         BackgroundResolution::PageSize
     };
+
+    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    if settings.cloud_refine || settings.cloud_inpaint {
+        let key = settings.gemini_api_key.trim();
+        if key.is_empty() {
+            return Err("已啟用雲端極致模式，請先輸入 Gemini API Key。".into());
+        }
+        let mut cfg = n2p_cloud::CloudConfig::new(key);
+        let model = settings.gemini_model.trim();
+        if !model.is_empty() {
+            cfg.text_model = model.to_owned();
+        }
+        cfg.use_generative_inpaint = settings.cloud_inpaint;
+        options.cloud = Some(cfg);
+    }
+
     Ok(options)
 }
 
@@ -314,16 +364,14 @@ mod tests {
         );
         assert_eq!(standard.pages, None);
 
-        let objects = convert_options(
-            Variant::Objects,
-            &Settings {
-                high_res_background: false,
-                pages: "1-2, 5".into(),
-                widescreen: true,
-            },
-            false,
-        )
-        .unwrap();
+        #[allow(clippy::needless_update)]
+        let obj_settings = Settings {
+            high_res_background: false,
+            pages: "1-2, 5".into(),
+            widescreen: true,
+            ..Default::default()
+        };
+        let objects = convert_options(Variant::Objects, &obj_settings, false).unwrap();
         assert!(objects.build.extract_objects);
         assert_eq!(objects.build.erase_mode, EraseMode::StrokeMask);
         assert_eq!(
@@ -375,5 +423,30 @@ mod tests {
         let fractions: Vec<f32> = steps.iter().map(|p| progress_fraction(*p).0).collect();
         assert!(fractions.windows(2).all(|w| w[0] <= w[1]), "{fractions:?}");
         assert!(fractions.iter().all(|f| (0.0..1.0).contains(f)));
+    }
+
+    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    #[test]
+    fn cloud_settings_require_api_key_and_propagate_to_options() {
+        let missing = Settings {
+            cloud_refine: true,
+            ..Default::default()
+        };
+        assert!(missing.cloud_missing_key());
+        assert!(convert_options(Variant::Standard, &missing, true).is_err());
+
+        let valid = Settings {
+            cloud_refine: true,
+            cloud_inpaint: true,
+            gemini_api_key: "AIzaTestKey123".into(),
+            gemini_model: "gemini-2.5-pro".into(),
+            ..Default::default()
+        };
+        assert!(!valid.cloud_missing_key());
+        let opts = convert_options(Variant::Standard, &valid, true).unwrap();
+        let cfg = opts.cloud.expect("應帶入 CloudConfig");
+        assert_eq!(cfg.api_key, "AIzaTestKey123");
+        assert_eq!(cfg.text_model, "gemini-2.5-pro");
+        assert!(cfg.use_generative_inpaint);
     }
 }

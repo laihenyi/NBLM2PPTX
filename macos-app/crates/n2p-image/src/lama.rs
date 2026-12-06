@@ -24,6 +24,7 @@
 use std::path::{Path, PathBuf};
 
 use n2p_core::{BBox, RgbImage};
+#[cfg(target_os = "macos")]
 use ort::ep::coreml::{ComputeUnits, ModelFormat};
 use ort::session::Session;
 use ort::session::builder::{AutoDevicePolicy, SessionBuilder};
@@ -80,6 +81,20 @@ pub fn default_model_path() -> Option<PathBuf> {
     }
     let base = if cfg!(target_os = "macos") {
         std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"))?
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })?
     } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         PathBuf::from(xdg)
     } else {
@@ -140,10 +155,8 @@ fn session_builder() -> Result<SessionBuilder, LamaError> {
 }
 
 /// 在 GPU 上載入轉換後的模型（必要時先轉換）。
+#[cfg(target_os = "macos")]
 fn load_gpu(original: &Path) -> Result<Session, LamaError> {
-    if !cfg!(target_os = "macos") {
-        return Err(LamaError::Runtime("GPU 推論只支援 macOS".into()));
-    }
     let converted = crate::gpu::ensure_converted(original).map_err(LamaError::Runtime)?;
     let cache = crate::gpu::compile_cache_dir(original);
     let mut coreml = ort::ep::CoreML::default()
@@ -159,6 +172,11 @@ fn load_gpu(original: &Path) -> Result<Session, LamaError> {
         .map_err(|e| LamaError::Runtime(e.to_string()))?
         .commit_from_file(&converted)?;
     Ok(session)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_gpu(_original: &Path) -> Result<Session, LamaError> {
+    Err(LamaError::Runtime("GPU 推論只支援 macOS".into()))
 }
 
 impl Lama {

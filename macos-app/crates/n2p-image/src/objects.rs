@@ -28,10 +28,10 @@ pub struct ObjectOptions {
 impl Default for ObjectOptions {
     fn default() -> Self {
         Self {
-            tolerance: 18,
-            min_background_fraction: 0.35,
+            tolerance: 11,
+            min_background_fraction: 0.55,
             min_area_fraction: 0.0008,
-            max_extent_fraction: 0.9,
+            max_extent_fraction: 0.82,
             join_radius: 3,
         }
     }
@@ -71,12 +71,85 @@ pub fn flat_background_color(image: &RgbImage, options: &ObjectOptions) -> Optio
         (sums[mode][1] / n) as u8,
         (sums[mode][2] / n) as u8,
     ];
-    let near = image
-        .data
-        .chunks_exact(3)
-        .filter(|p| is_near(p, color, options.tolerance))
-        .count();
-    (near as f64 / total as f64 >= options.min_background_fraction).then_some(color)
+    let tight_tol = (options.tolerance / 2).max(5);
+    let mut near = 0usize;
+    let mut core_near = 0usize;
+    let mut mad_sum = 0u64;
+    for p in image.data.chunks_exact(3) {
+        if is_near(p, color, options.tolerance) {
+            near += 1;
+            if is_near(p, color, tight_tol) {
+                core_near += 1;
+            }
+            mad_sum += p[0].abs_diff(color[0]) as u64
+                + p[1].abs_diff(color[1]) as u64
+                + p[2].abs_diff(color[2]) as u64;
+        }
+    }
+    if (near as f64 / total as f64) < options.min_background_fraction {
+        return None;
+    }
+    // 漸層／暗角頁面在 tolerance 內會均勻散開，核心窄帶佔比偏低且 MAD 偏高。
+    let core_ratio = core_near as f64 / near.max(1) as f64;
+    let global_mad = mad_sum as f64 / (near.max(1) as f64 * 3.0);
+    if core_ratio < 0.75 || global_mad > 3.5 {
+        return None;
+    }
+
+    // 4×4 格空間平坦度檢查：排除暗色藍圖格線、漸層暗角與顆粒紋理頁誤走平坦路徑。
+    if image.width >= 64 && image.height >= 64 {
+        let w = image.width as usize;
+        let h = image.height as usize;
+        let step = ((w.max(h)) / 800).max(1);
+        let mut flat_tiles = 0usize;
+        for ty in 0..4usize {
+            let y0 = ty * h / 4;
+            let y1 = (ty + 1) * h / 4;
+            for tx in 0..4usize {
+                let x0 = tx * w / 4;
+                let x1 = (tx + 1) * w / 4;
+                let mut tile_total = 0usize;
+                let mut tile_core = 0usize;
+                let mut tile_mad_sum = 0u64;
+                let mut adj_diff_sum = 0u64;
+                let mut adj_pairs = 0usize;
+                let mut y = y0;
+                while y < y1 {
+                    let mut x = x0;
+                    while x < x1 {
+                        let p = image.pixel(x as u32, y as u32);
+                        tile_total += 1;
+                        if is_near(&p, color, tight_tol) {
+                            tile_core += 1;
+                            tile_mad_sum += p[0].abs_diff(color[0]) as u64
+                                + p[1].abs_diff(color[1]) as u64
+                                + p[2].abs_diff(color[2]) as u64;
+                            if x + 1 < x1 {
+                                let right = image.pixel((x + 1) as u32, y as u32);
+                                adj_diff_sum += p[0].abs_diff(right[0]) as u64
+                                    + p[1].abs_diff(right[1]) as u64
+                                    + p[2].abs_diff(right[2]) as u64;
+                                adj_pairs += 1;
+                            }
+                        }
+                        x += step;
+                    }
+                    y += step;
+                }
+                let core_frac = tile_core as f64 / tile_total.max(1) as f64;
+                let tile_mad = tile_mad_sum as f64 / (tile_core.max(1) as f64 * 3.0);
+                let mean_adj = adj_diff_sum as f64 / (adj_pairs.max(1) as f64 * 3.0);
+                if core_frac >= 0.20 && tile_mad <= 3.5 && mean_adj <= 3.5 {
+                    flat_tiles += 1;
+                }
+            }
+        }
+        if flat_tiles < 10 {
+            return None;
+        }
+    }
+
+    Some(color)
 }
 
 #[inline]
@@ -154,14 +227,30 @@ pub fn find_flat_background_objects(
         {
             continue;
         }
+        // 拒絕巨型半頁／全頁稀疏背景塊（如格線與光暈連成一片的偽物件）
+        if area > page_area * 0.42
+            || (box_w > w as f64 * 0.75 && box_h > h as f64 * 0.75 && area / (box_w * box_h) < 0.70)
+        {
+            continue;
+        }
+        // 略過貼在頁緣的極細 JPEG 壓縮邊條雜訊
+        let thin_h_edge =
+            box_w >= w as f64 * 0.80 && box_h <= h as f64 * 0.025 && (min_y <= 3 || max_y + 4 >= h);
+        let thin_v_edge =
+            box_h >= h as f64 * 0.80 && box_w <= w as f64 * 0.025 && (min_x <= 3 || max_x + 4 >= w);
+        if thin_h_edge || thin_v_edge {
+            continue;
+        }
 
-        // 遮罩只收「真的與底色不同」的像素，不收為了併件而膨脹出來的部分。
+        // 遮罩只收「真的與底色不同」的像素，並填滿完全被物件封閉的內部孔洞
+        // （例如黑色畫框內與底色同亮的白色窗格、紅框內的白色手掌等）。
         let mut mask = Mask::new(image.width, image.height);
         for index in members {
             if different[index] {
                 mask.set((index % w) as u32, (index / w) as u32, true);
             }
         }
+        fill_interior_holes(&mut mask, min_x, min_y, max_x, max_y);
         objects.push(DetectedObject {
             bbox: BBox::new(
                 min_x as i64,
@@ -173,6 +262,50 @@ pub fn find_flat_background_objects(
         });
     }
     objects
+}
+
+/// 以 4-連通外部泛洪填滿物件外接框內完全被前景封閉的孔洞（如窗格、眼白等）。
+fn fill_interior_holes(mask: &mut Mask, min_x: usize, min_y: usize, max_x: usize, max_y: usize) {
+    let lw = max_x - min_x + 1;
+    let lh = max_y - min_y + 1;
+    let gw = lw + 2;
+    let gh = lh + 2;
+    let mut exterior = vec![false; gw * gh];
+    let mut queue = std::collections::VecDeque::new();
+    exterior[0] = true;
+    queue.push_back((0usize, 0usize));
+
+    while let Some((gx, gy)) = queue.pop_front() {
+        for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+            let nx = gx as i64 + dx;
+            let ny = gy as i64 + dy;
+            if nx < 0 || ny < 0 || nx >= gw as i64 || ny >= gh as i64 {
+                continue;
+            }
+            let (nxu, nyu) = (nx as usize, ny as usize);
+            let nidx = nyu * gw + nxu;
+            if exterior[nidx] {
+                continue;
+            }
+            let is_solid = if nxu >= 1 && nxu <= lw && nyu >= 1 && nyu <= lh {
+                mask.get((min_x + nxu - 1) as u32, (min_y + nyu - 1) as u32)
+            } else {
+                false
+            };
+            if !is_solid {
+                exterior[nidx] = true;
+                queue.push_back((nxu, nyu));
+            }
+        }
+    }
+
+    for ly in 0..lh {
+        for lx in 0..lw {
+            if !exterior[(ly + 1) * gw + (lx + 1)] {
+                mask.set((min_x + lx) as u32, (min_y + ly) as u32, true);
+            }
+        }
+    }
 }
 
 /// 方形核膨脹（可分離，O(n·r)）。
@@ -300,5 +433,28 @@ mod tests {
         fill(&mut image, BBox::new(144, 100, 184, 140), [180, 90, 40]);
         let objects = find_flat_background_objects(&image, &ObjectOptions::default());
         assert_eq!(objects.len(), 1);
+    }
+
+    #[test]
+    fn dark_blueprint_vignette_is_not_flat() {
+        // 模擬暗灰藍漸層底 + 細微藍圖格線：不得誤判成平坦底色。
+        let mut image = canvas(400, 240, [20, 28, 36]);
+        for y in 0..240u32 {
+            for x in 0..400u32 {
+                let dx = (x as f64 - 200.0) / 200.0;
+                let dy = (y as f64 - 120.0) / 120.0;
+                let vig = (1.0 - (dx * dx + dy * dy).sqrt().min(1.0)) * 22.0;
+                let grid = if x % 24 == 0 || y % 24 == 0 {
+                    12.0
+                } else {
+                    0.0
+                };
+                let r = (14.0 + vig + grid).clamp(0.0, 255.0) as u8;
+                let g = (22.0 + vig + grid).clamp(0.0, 255.0) as u8;
+                let b = (30.0 + vig + grid).clamp(0.0, 255.0) as u8;
+                image.set_pixel(x, y, [r, g, b]);
+            }
+        }
+        assert!(flat_background_color(&image, &ObjectOptions::default()).is_none());
     }
 }

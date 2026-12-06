@@ -73,6 +73,20 @@ pub fn default_model_dir() -> Option<PathBuf> {
     }
     let base = if cfg!(target_os = "macos") {
         std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"))?
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })?
     } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         PathBuf::from(xdg)
     } else {
@@ -105,22 +119,25 @@ pub struct SamOptions<'a> {
     pub max_excluded_fraction: f64,
     /// 要排除的區域（原圖座標），通常是擦字區域。
     pub exclude: Option<&'a Mask>,
+    /// 額外的前景候選框（原圖座標），以 SAM Box Prompt（label 2/3）精準解碼。
+    pub extra_boxes: &'a [BBox],
 }
 
 impl Default for SamOptions<'_> {
     fn default() -> Self {
         Self {
             grid: 16,
-            min_iou: 0.88,
-            min_stability: 0.92,
+            min_iou: 0.85,
+            min_stability: 0.88,
             weak_min_iou: 0.70,
             weak_min_stability: 0.70,
             min_area_fraction: 0.0005,
-            max_area_fraction: 0.25,
-            max_extent_fraction: 0.8,
+            max_area_fraction: 0.38,
+            max_extent_fraction: 0.82,
             drop_border_touching: true,
-            max_excluded_fraction: 0.5,
+            max_excluded_fraction: 0.72,
             exclude: None,
+            extra_boxes: &[],
         }
     }
 }
@@ -234,17 +251,79 @@ impl Sam {
             }
         }
 
-        // 3. 幾何與排除區過濾
+        // 2B. 額外前景候選框以 Box Prompt（label = [2, 3]）解碼，取全部 4 個輸出槽位（含第 0 槽單義遮罩）。
+        let to_low = scale / 4.0;
+        for &box_orig in options.extra_boxes {
+            if box_orig.is_empty() {
+                continue;
+            }
+            let x1 = (box_orig.left as f64 * scale).clamp(0.0, (input_w - 1) as f64) as f32;
+            let y1 = (box_orig.top as f64 * scale).clamp(0.0, (input_h - 1) as f64) as f32;
+            let x2 = (box_orig.right as f64 * scale).clamp(x1 as f64 + 1.0, input_w as f64) as f32;
+            let y2 = (box_orig.bottom as f64 * scale).clamp(y1 as f64 + 1.0, input_h as f64) as f32;
+            let prompt_w = (box_orig.width() as f64 * to_low).max(2.0);
+            let prompt_h = (box_orig.height() as f64 * to_low).max(2.0);
+            let low_res = self.decode_box(&embeddings, [x1, y1, x2, y2], input_w, input_h)?;
+            for (k, iou) in low_res.iou.iter().enumerate() {
+                if *iou < 0.76 {
+                    continue;
+                }
+                let plane = &low_res.masks[k * LOW_RES * LOW_RES..(k + 1) * LOW_RES * LOW_RES];
+                if let Some(mut candidate) = Candidate::from_logits(plane, crop_w, crop_h, *iou)
+                    && candidate.stability >= 0.80
+                {
+                    let cw = (candidate.bbox.2 - candidate.bbox.0) as f64;
+                    let ch = (candidate.bbox.3 - candidate.bbox.1) as f64;
+                    if cw <= prompt_w * 1.35 + 4.0 && ch <= prompt_h * 1.35 + 4.0 {
+                        candidate.weak = false;
+                        candidates.push(candidate);
+                    }
+                }
+            }
+        }
+
+        // 3. 幾何、邊界裁切背景過濾、排除區與畫布／周界孤立度過濾
         let page = (crop_w * crop_h) as f64;
+        let global_bg = estimate_global_canvas_bg(image);
         candidates.retain(|c| {
             let fraction = c.area as f64 / page;
             let (bw, bh) = (c.bbox.2 - c.bbox.0, c.bbox.3 - c.bbox.1);
-            fraction >= options.min_area_fraction
-                && fraction <= options.max_area_fraction
-                && (bw as f64) <= crop_w as f64 * options.max_extent_fraction
-                && (bh as f64) <= crop_h as f64 * options.max_extent_fraction
-                && !(options.drop_border_touching
-                    && (c.bbox.0 == 0 || c.bbox.1 == 0 || c.bbox.2 >= crop_w || c.bbox.3 >= crop_h))
+            if fraction < options.min_area_fraction
+                || fraction > options.max_area_fraction
+                || (bw as f64) > crop_w as f64 * options.max_extent_fraction
+                || (bh as f64) > crop_h as f64 * options.max_extent_fraction
+            {
+                return false;
+            }
+
+            let ring_c = canvas_ring_contrast(c, crop_w, crop_h, image, scale);
+            let global_c = global_bg_contrast(c, crop_w, image, scale, global_bg);
+            if ring_c < 22.0 || global_c < 24.0 {
+                return false;
+            }
+
+            // 貼邊候選預設視為被截斷的場景牆面／地板木條／角落裝飾並丟棄，
+            // 僅破例保留大型高顯著性主視覺前景（如石塊鑿刀、發光燈塔）。
+            let edges_touched = (c.bbox.0 <= 1) as u8
+                + (c.bbox.1 <= 1) as u8
+                + (c.bbox.2 + 1 >= crop_w) as u8
+                + (c.bbox.3 + 1 >= crop_h) as u8;
+            if options.drop_border_touching && edges_touched > 0 {
+                let is_hero_subject = edges_touched <= 2
+                    && fraction >= 0.09
+                    && (bw as f64) <= (bh as f64) * 3.2
+                    && (bh as f64) <= (bw as f64) * 3.2
+                    && c.score >= 0.86
+                    && c.stability >= 0.88
+                    && ring_c >= 28.0
+                    && global_c >= 34.0;
+                if !is_hero_subject {
+                    return false;
+                }
+            }
+
+            // 周界孤立度守門：避免把連續木門／木樑／階梯拆成相鄰同色塊
+            perimeter_isolation_ratio(c, crop_w, crop_h, image, scale) >= 0.56
         });
         if let Some(exclude) = options.exclude {
             candidates.retain(|c| {
@@ -270,11 +349,45 @@ impl Sam {
         input_w: usize,
         input_h: usize,
     ) -> Result<LowRes, SamError> {
+        // 單點提示要補一個 (0, 0)、label -1 的填充點（SAM ONNX 匯出的慣例）。
+        self.decode_prompts(
+            embeddings,
+            vec![x, y, 0.0, 0.0],
+            vec![1.0f32, -1.0],
+            input_w,
+            input_h,
+        )
+    }
+
+    fn decode_box(
+        &mut self,
+        embeddings: &[f32],
+        box_xyxy: [f32; 4],
+        input_w: usize,
+        input_h: usize,
+    ) -> Result<LowRes, SamError> {
+        // Box Prompt：左上點 label = 2.0、右下點 label = 3.0。
+        self.decode_prompts(
+            embeddings,
+            box_xyxy.to_vec(),
+            vec![2.0f32, 3.0],
+            input_w,
+            input_h,
+        )
+    }
+
+    fn decode_prompts(
+        &mut self,
+        embeddings: &[f32],
+        point_coords: Vec<f32>,
+        point_labels: Vec<f32>,
+        input_w: usize,
+        input_h: usize,
+    ) -> Result<LowRes, SamError> {
         let inputs = ort::inputs![
             "image_embeddings" => Tensor::from_array(([1usize, 256, 64, 64], embeddings.to_vec()))?,
-            // 單點提示要補一個 (0, 0)、label -1 的填充點（SAM ONNX 匯出的慣例）。
-            "point_coords" => Tensor::from_array(([1usize, 2, 2], vec![x, y, 0.0, 0.0]))?,
-            "point_labels" => Tensor::from_array(([1usize, 2], vec![1.0f32, -1.0]))?,
+            "point_coords" => Tensor::from_array(([1usize, 2, 2], point_coords))?,
+            "point_labels" => Tensor::from_array(([1usize, 2], point_labels))?,
             "mask_input" => Tensor::from_array(([1usize, 1, 256, 256], vec![0.0f32; 256 * 256]))?,
             "has_mask_input" => Tensor::from_array(([1usize], vec![0.0f32]))?,
             // 只用低解析度輸出；高解析度輸出取最小以省時間。
@@ -487,8 +600,9 @@ fn touching(a: &Candidate, b: &Candidate, crop_w: usize) -> bool {
 fn select(candidates: &[Candidate], crop_w: usize) -> Vec<usize> {
     // 只處理幾乎相同的遮罩；「整體 vs. 碎片」（IoU 常在 0.85–0.9）留給第 2 步。
     const DUPLICATE_IOU: f64 = 0.95;
-    const CONTAINED: f64 = 0.8;
-    const MAX_PARTIAL_OVERLAP: f64 = 0.3;
+    const CONTAINED: f64 = 0.65;
+    const MAX_PARTIAL_OVERLAP: f64 = 0.30;
+    const MAX_PIECE_OVERLAP: f64 = 0.35;
     // 碎片解釋不到這個比例，大候選就是含有大量新像素的「整體」。
     const WHOLE_EXPLAINED: f64 = 0.5;
 
@@ -508,17 +622,49 @@ fn select(candidates: &[Candidate], crop_w: usize) -> Vec<usize> {
     }
 
     unique.sort_by_key(|i| candidates[*i].area);
+    let page_low = candidates
+        .first()
+        .map(|c| c.bits.len())
+        .unwrap_or(crop_w)
+        .max(1) as f64;
+    let min_sibling_area = (page_low * 0.006).ceil() as usize;
+
     let mut kept: Vec<usize> = Vec::new();
     for index in unique {
         let c = &candidates[index];
         let mut contained = Vec::new();
         let mut overlap = 0usize;
+        let mut max_non_contained_piece_ratio = 0.0f64;
         for k in &kept {
             let piece = &candidates[*k];
             let inter = intersection(piece, c, crop_w);
             overlap += inter;
-            if inter as f64 >= piece.area as f64 * CONTAINED {
+            let piece_ratio = inter as f64 / piece.area.max(1) as f64;
+            if piece_ratio >= CONTAINED {
                 contained.push(*k);
+            } else if piece_ratio > max_non_contained_piece_ratio {
+                max_non_contained_piece_ratio = piece_ratio;
+            }
+        }
+        // 避免新候選與既有非包含物件共用超過 35% 的小物件像素（杜絕父子／偏位重疊重複切圖）
+        if max_non_contained_piece_ratio > MAX_PIECE_OVERLAP {
+            continue;
+        }
+        // 防過度合併守門：若已包住 >= 2 個大型獨立兄弟物件（例如三根羅馬柱或三座拱門），
+        // 且合併候選面積明顯大於最大兄弟物件（> 1.7×），絕不讓大框吞併兄弟物件。
+        let substantial_siblings: Vec<usize> = contained
+            .iter()
+            .copied()
+            .filter(|&k| !candidates[k].weak && candidates[k].area >= min_sibling_area)
+            .collect();
+        if substantial_siblings.len() >= 2 {
+            let max_sib = substantial_siblings
+                .iter()
+                .map(|&k| candidates[k].area)
+                .max()
+                .unwrap_or(0);
+            if c.area * 10 > max_sib * 17 {
+                continue;
             }
         }
         if c.weak {
@@ -577,6 +723,214 @@ fn connected(pieces: &[usize], candidates: &[Candidate], crop_w: usize) -> bool 
         }
     }
     reached.iter().all(|r| *r)
+}
+
+/// 以外緣加權直方圖估計整頁畫布主色（供過濾夾在兩件亮物件之間的暗色背景縫隙）。
+fn estimate_global_canvas_bg(image: &RgbImage) -> [f64; 3] {
+    let step_x = (image.width / 96).max(1);
+    let step_y = (image.height / 54).max(1);
+    let border_x = (image.width / 10).max(1);
+    let border_y = (image.height / 10).max(1);
+    let mut bins = vec![0u32; 16 * 16 * 16];
+    let mut sums = vec![[0u64; 3]; 16 * 16 * 16];
+    let mut best_key = 0usize;
+    let mut best_cnt = 0u32;
+
+    let mut y = 0;
+    while y < image.height {
+        let mut x = 0;
+        while x < image.width {
+            let p = image.pixel(x, y);
+            let on_border = x < border_x
+                || x + border_x >= image.width
+                || y < border_y
+                || y + border_y >= image.height;
+            let w = if on_border { 3u32 } else { 1u32 };
+            let key =
+                ((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4);
+            bins[key] += w;
+            sums[key][0] += p[0] as u64 * w as u64;
+            sums[key][1] += p[1] as u64 * w as u64;
+            sums[key][2] += p[2] as u64 * w as u64;
+            if bins[key] > best_cnt {
+                best_cnt = bins[key];
+                best_key = key;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if best_cnt == 0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let n = best_cnt as f64;
+    [
+        sums[best_key][0] as f64 / n,
+        sums[best_key][1] as f64 / n,
+        sums[best_key][2] as f64 / n,
+    ]
+}
+
+/// 計算候選遮罩內部像素相對於全域畫布主色的平均歐氏色差。
+fn global_bg_contrast(
+    c: &Candidate,
+    crop_w: usize,
+    image: &RgbImage,
+    scale: f64,
+    global_bg: [f64; 3],
+) -> f64 {
+    let mut dist_sum = 0.0f64;
+    let mut cnt = 0usize;
+    for y in c.bbox.1..c.bbox.3 {
+        for x in c.bbox.0..c.bbox.2 {
+            if !c.bits[y * crop_w + x] {
+                continue;
+            }
+            let ox = ((((x as f64 + 0.5) * 4.0) / scale) as u32).min(image.width - 1);
+            let oy = ((((y as f64 + 0.5) * 4.0) / scale) as u32).min(image.height - 1);
+            let p = image.pixel(ox, oy);
+            let dr = p[0] as f64 - global_bg[0];
+            let dg = p[1] as f64 - global_bg[1];
+            let db = p[2] as f64 - global_bg[2];
+            dist_sum += (dr * dr + dg * dg + db * db).sqrt();
+            cnt += 1;
+        }
+    }
+    if cnt == 0 { 0.0 } else { dist_sum / cnt as f64 }
+}
+
+/// 計算候選周界像素與正外側 2 格背景像素具有明顯色差（>= 22）的比例，
+/// 用於淘汰嵌在連續建築材質（木門板、木樑、牆面凹格）中的偽獨立物件。
+fn perimeter_isolation_ratio(
+    c: &Candidate,
+    crop_w: usize,
+    crop_h: usize,
+    image: &RgbImage,
+    scale: f64,
+) -> f64 {
+    let sample = |lx: usize, ly: usize| -> [f64; 3] {
+        let ox = ((((lx as f64 + 0.5) * 4.0) / scale) as u32).min(image.width - 1);
+        let oy = ((((ly as f64 + 0.5) * 4.0) / scale) as u32).min(image.height - 1);
+        let p = image.pixel(ox, oy);
+        [p[0] as f64, p[1] as f64, p[2] as f64]
+    };
+
+    let mut total = 0usize;
+    let mut distinct = 0usize;
+    for y in c.bbox.1..c.bbox.3 {
+        for x in c.bbox.0..c.bbox.2 {
+            if !c.bits[y * crop_w + x] {
+                continue;
+            }
+            for &(dx, dy) in &[(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                let nx = x as i32 + dx;
+                let ny = y as i32 + dy;
+                if nx < 0 || ny < 0 || nx >= crop_w as i32 || ny >= crop_h as i32 {
+                    continue;
+                }
+                if c.bits[ny as usize * crop_w + nx as usize] {
+                    continue;
+                }
+                let ox = (x as i32 + dx * 2).clamp(0, crop_w as i32 - 1) as usize;
+                let oy = (y as i32 + dy * 2).clamp(0, crop_h as i32 - 1) as usize;
+                if c.bits[oy * crop_w + ox] {
+                    continue;
+                }
+                let pin = sample(x, y);
+                let pout = sample(ox, oy);
+                let dr = pin[0] - pout[0];
+                let dg = pin[1] - pout[1];
+                let db = pin[2] - pout[2];
+                total += 1;
+                if (dr * dr + dg * dg + db * db).sqrt() >= 22.0 {
+                    distinct += 1;
+                }
+            }
+        }
+    }
+    if total == 0 {
+        1.0
+    } else {
+        distinct as f64 / total as f64
+    }
+}
+
+/// 計算候選遮罩內部像素相對於其外圍 2 格（約 6–8px 1024-space）畫布平均色的平均色差，
+/// 用於淘汰與周圍背景幾乎無異的空背景誤檢塊。
+fn canvas_ring_contrast(
+    c: &Candidate,
+    crop_w: usize,
+    crop_h: usize,
+    image: &RgbImage,
+    scale: f64,
+) -> f64 {
+    let sample_rgb = |lx: usize, ly: usize| -> [f64; 3] {
+        let ox = ((((lx as f64 + 0.5) * 4.0) / scale) as u32).min(image.width - 1);
+        let oy = ((((ly as f64 + 0.5) * 4.0) / scale) as u32).min(image.height - 1);
+        let p = image.pixel(ox, oy);
+        [p[0] as f64, p[1] as f64, p[2] as f64]
+    };
+
+    let rx0 = c.bbox.0.saturating_sub(2);
+    let ry0 = c.bbox.1.saturating_sub(2);
+    let rx1 = (c.bbox.2 + 2).min(crop_w);
+    let ry1 = (c.bbox.3 + 2).min(crop_h);
+
+    let mut ring_sum = [0.0f64; 3];
+    let mut ring_cnt = 0usize;
+    for y in ry0..ry1 {
+        for x in rx0..rx1 {
+            if c.bits[y * crop_w + x] {
+                continue;
+            }
+            // 只取距離遮罩 <= 2 格的外環像素
+            let mut near_mask = false;
+            'outer: for dy in y.saturating_sub(2)..=(y + 2).min(crop_h - 1) {
+                for dx in x.saturating_sub(2)..=(x + 2).min(crop_w - 1) {
+                    if c.bits[dy * crop_w + dx] {
+                        near_mask = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if near_mask {
+                let p = sample_rgb(x, y);
+                ring_sum[0] += p[0];
+                ring_sum[1] += p[1];
+                ring_sum[2] += p[2];
+                ring_cnt += 1;
+            }
+        }
+    }
+    if ring_cnt == 0 {
+        return 255.0;
+    }
+    let ring_mean = [
+        ring_sum[0] / ring_cnt as f64,
+        ring_sum[1] / ring_cnt as f64,
+        ring_sum[2] / ring_cnt as f64,
+    ];
+
+    let mut dist_sum = 0.0f64;
+    let mut inner_cnt = 0usize;
+    for y in c.bbox.1..c.bbox.3 {
+        for x in c.bbox.0..c.bbox.2 {
+            if !c.bits[y * crop_w + x] {
+                continue;
+            }
+            let p = sample_rgb(x, y);
+            let dr = p[0] - ring_mean[0];
+            let dg = p[1] - ring_mean[1];
+            let db = p[2] - ring_mean[2];
+            dist_sum += (dr * dr + dg * dg + db * db).sqrt();
+            inner_cnt += 1;
+        }
+    }
+    if inner_cnt == 0 {
+        0.0
+    } else {
+        dist_sum / inner_cnt as f64
+    }
 }
 
 /// 候選有多少比例落在排除區內（以每個低解析度像素中心對應的原圖像素判斷）。
@@ -712,6 +1066,18 @@ mod tests {
     }
 
     #[test]
+    fn substantial_siblings_are_not_over_merged_by_shared_base() {
+        // 三根並排羅馬柱各自都是大型物件，共用底座的超大合併遮罩不可吞併它們。
+        let p1 = candidate(&[(2, 4, 10, 22)], 0.95);
+        let p2 = candidate(&[(14, 4, 22, 22)], 0.95);
+        let p3 = candidate(&[(26, 4, 34, 22)], 0.95);
+        let merged = candidate(&[(2, 4, 34, 25)], 0.96);
+        let mut kept = select(&[p1, p2, p3, merged], W);
+        kept.sort();
+        assert_eq!(kept, vec![0, 1, 2]);
+    }
+
+    #[test]
     fn whole_object_absorbs_scattered_fragments() {
         // 兩段冰晶碎片彼此不相接，但只佔雪花的一小部分 → 雪花取代碎片。
         let a = candidate(&[(10, 10, 12, 12)], 0.95);
@@ -756,6 +1122,15 @@ mod tests {
         let a = candidate(&[(5, 5, 15, 15)], 0.95);
         let b = candidate(&[(10, 5, 20, 15)], 0.95);
         assert_eq!(select(&[a, b], W).len(), 1);
+    }
+
+    #[test]
+    fn larger_candidate_partially_overlapping_smaller_kept_piece_is_dropped() {
+        // 小物件 10×10 已被保留，大物件 20×20 只重疊其中 50%（未達包含門檻 65%，且僅佔大物件 12.5%），
+        // 必須丟掉大物件避免雙重重複切圖。
+        let small = candidate(&[(5, 5, 15, 15)], 0.95);
+        let shifted_large = candidate(&[(10, 5, 30, 25)], 0.94);
+        assert_eq!(select(&[small, shifted_large], W), vec![0]);
     }
 
     #[test]

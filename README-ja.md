@@ -5,51 +5,54 @@
 [![GitHub forks](https://img.shields.io/github/forks/laihenyi/NBLM2PPTX)](https://github.com/laihenyi/NBLM2PPTX/network/members)
 [![GitHub issues](https://img.shields.io/github/issues/laihenyi/NBLM2PPTX)](https://github.com/laihenyi/NBLM2PPTX/issues)
 
-NotebookLM からエクスポートした PDF を**背景画像とテキストが分離された** PPTX プレゼンテーションに変換します。
+NotebookLM からエクスポートした PDF を、**背景画像・ネイティブ図形／表・編集可能なテキスト層に分離された** PPTX に変換します。
 
-> ✨ **更新 (2026-10-21)**: macOS ネイティブ版 NBLM2PPTX v0.1.1 をリリース。Mac 上だけで PDF を編集可能な PPTX に変換。API キー不要、Apple の公証済み。詳しくは下の「macOS ネイティブ版」を参照してください。
+> ✨ **更新 (2026-12-07)**: **NBLM2PPTX v0.2.0** リリース — リッチテキスト（色・蛍光マーカー・太字・縦書き）、ネイティブ図形／表、1px 精度のオブジェクト切り出し＋SVG ベクター化、そして **Windows x64 ネイティブ版** を追加しました。
 
 [English](README.md) | [繁體中文](README-zh-TW.md) | [简体中文](README-zh-CN.md) | [Español](README-es.md) | [Français](README-fr.md)
 
-## macOS ネイティブ版（オフライン、Rust）
+## ネイティブアプリ（macOS & Windows、オフライン Rust）
 
-**NBLM2PPTX for macOS** は Mac 上だけで動くネイティブアプリです。API キーは不要で、ファイルはアップロードされません。ソースコードは [`macos-app/`](macos-app/) にあります。
+**NBLM2PPTX** はローカル環境で完結するネイティブアプリです。標準では API キー不要、ファイルはアップロードされません。ソースコード：[`macos-app/`](macos-app/)。
 
-- **ダウンロード**：[Releases ページ](https://github.com/laihenyi/NBLM2PPTX/releases/tag/n2p-rs-v0.1.1)（`NotebookLM2PPT-notarized.zip`）
-- **OCR**：macOS 内蔵の Vision（デバイス上で処理）
-- **文字消去**：文字のストロークだけを消し、テクスチャのある背景は GPU（CoreML）上の LaMa で復元
-- **オブジェクト切り出し（実験的）**：アイコンやイラストを移動可能な画像に（MobileSAM）
-- **アプリ**：ドラッグ＆ドロップの GUI。Developer ID で署名し、Apple の公証済み。モデル（約 253 MB）は初回起動時にダウンロード
-- **動作要件**：Apple Silicon。GPU 推論には macOS 12 以降
+- **ダウンロード（v0.2.0）**：
+  - **macOS**：[Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) または [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-notarized.zip`、公証済み）
+  - **Windows (x64)**：[GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-windows-x64.zip`、`NBLM2PPTX.exe` GUI ＋ `n2p.exe` CLI）
+- **オフライン OCR**：macOS は Apple Vision、Windows は内蔵 `Windows.Media.Ocr` を使用（縦書き補完対応）
+- **リッチテキスト＆ネイティブ図形／表**：文字色・蛍光マーカー・太字・箇条書き・縦書き（`eaVert`）を保持し、枠線カードや表を PowerPoint ネイティブの図形・表として出力
+- **高精度オブジェクト切り出し**：MobileSAM ボックスプロンプト＋1px 境界スナップで切り出し、フラットアイコンは SVG＋PNG で二重埋め込み
+- **任意 BYOK クラウドモード（単体配布版／CLI のみ）**：既定は完全オフライン。詳細設定で個人の Gemini API キーを入力すると意味補正や背景補完を利用可能（Mac App Store 版には含まれません）
+- **動作要件**：Apple Silicon macOS 12 以降、または Windows 10 (1803+) / Windows 11 (64-bit)。初回起動時にモデル（約 253 MB）をダウンロード
 
-ビルド方法、コマンドラインの使い方、設計メモは [`macos-app/README.md`](macos-app/README.md)、サードパーティのライセンスは [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md) を参照してください。
+ビルド方法・CLI の使い方：[`macos-app/README.md`](macos-app/README.md)／サードパーティライセンス：[`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md)。
 
 ### 変換前後の比較（標準版）
 
-| 元の PDF（NotebookLM） | 出力（編集可能な PPTX、macOS アプリ） |
+| 元の PDF（NotebookLM） | 出力（編集可能な PPTX） |
 |:---:|:---:|
 | <img src="assets/demo-after.png" width="400"> | <img src="assets/demo-native-v0.1.1-alpha6.jpg" width="400"> |
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
-> 文字は編集可能なテキストボックスになり、イラストは背景に残り、NotebookLM の透かしは除去されます（出力は LibreOffice で描画）。
-> 図で確認できる現在の制限：蛍光マーカーの色は保持されず、太字が失われることがあり、OCR がまれに誤認識します。
+> テキストは編集可能になり、NotebookLM の透かしは自動除去されます（画像は v0.1.1 プレビュー。v0.2.0 で蛍光マーカー・太字・縦書き・ネイティブ図形／表に対応しました）。
+
+### v0.2.0（2026-12-07）
+
+- **Windows x64 ネイティブ版を追加**：`Windows.Media.Ocr` オフライン認識とポータブルな `NBLM2PPTX.exe` / `n2p.exe`
+- **リッチテキスト・ネイティブ図形／表**：蛍光マーカー・太字・縦書き・枠線カード・表のネイティブ出力に対応
+- **1px 精度オブジェクト切り出し＋SVG ベクター化**：白縁や誤分割を大幅に低減
+- **任意 BYOK クラウドモード**（単体配布版／CLI のみ）
 
 ### v0.1.1（2026-10-21）
 
-- **オブジェクト版が約 2 倍速く、ピークメモリは約 6 GB → 約 1.9 GB**：SAM を CPU のみで実行（11 ページのスライドで 47–86 秒、以前は 103–183 秒）
-- 複数行の本文は元のスライドどおり左揃えに（以前は常に中央揃え）
-- オブジェクト切り出しのマスク膨張を高速化
-- GUI：モデル欄に LaMa の GPU 版が準備済みかを表示
-- 開発ツール：PowerPoint 互換性チェックは自分で開いたプレゼンテーションだけを読み取り、閉じる
+- オブジェクト版を約 2 倍高速化し、ピークメモリを約 6 GB → 約 1.9 GB に削減
 
 ### v0.1.0（2026-10-21）
 
-- 初回リリース：ドラッグ＆ドロップのアプリ、署名・公証済み
-- 速度（Apple Silicon、11 ページのスライド）：標準版 29–45 秒（約 1.1–1.4 GB）、オブジェクト版 103–183 秒（約 6 GB）
+- 初回リリース：ドラッグ＆ドロップ対応 macOS アプリ
 
 ## Gemini 支援 Web 版（更新終了）
 
-以前の Gemini 支援 Web 版（`index.html` と各言語版、デモ動画プロジェクト）は [`legacy-web/`](legacy-web/) にアーカイブしました。**今後は更新されません**。必要な開発者はそこから利用してください。説明：[`legacy-web/README-ja.md`](legacy-web/README-ja.md)。
+旧 Web 版は [`legacy-web/`](legacy-web/) にアーカイブ済みで**更新終了**です。説明：[`legacy-web/README-ja.md`](legacy-web/README-ja.md)。
 
 ## License
 

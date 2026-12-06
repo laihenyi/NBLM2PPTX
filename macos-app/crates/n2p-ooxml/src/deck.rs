@@ -9,11 +9,13 @@ use std::path::Path;
 use crate::background::Background;
 use crate::emu::{Rect, SlideSize};
 use crate::error::{Error, Result};
+use crate::group::GroupShape;
 use crate::opc::{Package, REL_TYPE_SLIDE, REL_TYPE_SLIDE_LAYOUT};
 use crate::picture::Picture;
 use crate::pres::{self, PRESENTATION_PART};
-use crate::shape::TextBox;
+use crate::shape::{AutoShape, TextBox};
 use crate::slide;
+use crate::table::TableShape;
 use crate::xml::Document;
 
 /// 一份簡報。
@@ -153,6 +155,43 @@ impl Deck {
         })
     }
 
+    /// 在該頁最底層插入通用幾何形狀（`ZOrderPosition = 0`），回傳形狀 id。
+    pub fn insert_auto_shape_at_bottom(&mut self, index: usize, shape: &AutoShape) -> Result<u32> {
+        self.with_slide(index, |doc| {
+            let id = slide::next_shape_id(doc);
+            slide::insert_shape_at_bottom(doc, shape.build(id))?;
+            Ok(id)
+        })
+    }
+
+    /// 在該頁末端追加通用幾何形狀（最上層），回傳形狀 id。
+    pub fn push_auto_shape(&mut self, index: usize, shape: &AutoShape) -> Result<u32> {
+        self.with_slide(index, |doc| {
+            let id = slide::next_shape_id(doc);
+            slide::append_shape(doc, shape.build(id))?;
+            Ok(id)
+        })
+    }
+
+    /// 幫第 `index` 頁註冊一張影像並回傳 `rId`（供 `GroupMember::Picture` 等手動組裝使用）。
+    pub fn add_image(&mut self, index: usize, image: Vec<u8>, extension: &str) -> Result<String> {
+        let part = self.slide_part(index)?;
+        self.package.add_image_for(&part, image, extension)
+    }
+
+    /// 幫第 `index` 頁註冊一組 PNG 降級圖 + SVG 向量圖，回傳 `(png_rid, svg_rid)`。
+    pub fn add_svg_image(
+        &mut self,
+        index: usize,
+        png: Vec<u8>,
+        svg: Vec<u8>,
+    ) -> Result<(String, String)> {
+        let part = self.slide_part(index)?;
+        let png_rid = self.package.add_image_for(&part, png, "png")?;
+        let svg_rid = self.package.add_image_for(&part, svg, "svg")?;
+        Ok((png_rid, svg_rid))
+    }
+
     /// 在該頁最底層插入圖片（`ZOrderPosition = 0`），回傳 `(形狀 id, rId)`。
     pub fn insert_picture_at_bottom(
         &mut self,
@@ -172,6 +211,28 @@ impl Deck {
         Ok((id, rid))
     }
 
+    /// 在該頁最底層插入內嵌 SVG（附 PNG 降級圖）的圖片，回傳 `(形狀 id, png_rid, svg_rid)`。
+    pub fn insert_svg_picture_at_bottom(
+        &mut self,
+        index: usize,
+        png: Vec<u8>,
+        svg: Vec<u8>,
+        rect: Rect,
+        name: &str,
+    ) -> Result<(u32, String, String)> {
+        let part = self.slide_part(index)?;
+        let png_rid = self.package.add_image_for(&part, png, "png")?;
+        let svg_rid = self.package.add_image_for(&part, svg, "svg")?;
+        let mut doc = self.package.xml(&part)?;
+        let id = slide::next_shape_id(&doc);
+        let pic = Picture::new(name, png_rid.clone(), rect)
+            .svg_embed(svg_rid.clone())
+            .build(id);
+        slide::insert_shape_at_bottom(&mut doc, pic)?;
+        self.package.set_xml(&part, &doc)?;
+        Ok((id, png_rid, svg_rid))
+    }
+
     /// 在該頁末端追加圖片（最上層）。
     pub fn push_picture(
         &mut self,
@@ -188,6 +249,55 @@ impl Deck {
         slide::append_shape(&mut doc, Picture::new(name, rid.clone(), rect).build(id))?;
         self.package.set_xml(&part, &doc)?;
         Ok((id, rid))
+    }
+
+    /// 在該頁末端追加內嵌 SVG（附 PNG 降級圖）的圖片，回傳 `(形狀 id, png_rid, svg_rid)`。
+    pub fn push_svg_picture(
+        &mut self,
+        index: usize,
+        png: Vec<u8>,
+        svg: Vec<u8>,
+        rect: Rect,
+        name: &str,
+    ) -> Result<(u32, String, String)> {
+        let part = self.slide_part(index)?;
+        let png_rid = self.package.add_image_for(&part, png, "png")?;
+        let svg_rid = self.package.add_image_for(&part, svg, "svg")?;
+        let mut doc = self.package.xml(&part)?;
+        let id = slide::next_shape_id(&doc);
+        let pic = Picture::new(name, png_rid.clone(), rect)
+            .svg_embed(svg_rid.clone())
+            .build(id);
+        slide::append_shape(&mut doc, pic)?;
+        self.package.set_xml(&part, &doc)?;
+        Ok((id, png_rid, svg_rid))
+    }
+
+    /// 在該頁最底層插入群組形狀，回傳群組自身的形狀 id。
+    pub fn insert_group_at_bottom(&mut self, index: usize, group: &GroupShape) -> Result<u32> {
+        self.with_slide(index, |doc| {
+            let id = slide::next_shape_id(doc);
+            slide::insert_shape_at_bottom(doc, group.build(id))?;
+            Ok(id)
+        })
+    }
+
+    /// 在該頁末端追加群組形狀（最上層），回傳群組自身的形狀 id。
+    pub fn push_group(&mut self, index: usize, group: &GroupShape) -> Result<u32> {
+        self.with_slide(index, |doc| {
+            let id = slide::next_shape_id(doc);
+            slide::append_shape(doc, group.build(id))?;
+            Ok(id)
+        })
+    }
+
+    /// 在該頁末端追加原生表格形狀（`<p:graphicFrame>`），回傳形狀 id。
+    pub fn push_table(&mut self, index: usize, table: &TableShape) -> Result<u32> {
+        self.with_slide(index, |doc| {
+            let id = slide::next_shape_id(doc);
+            slide::append_shape(doc, table.build(id))?;
+            Ok(id)
+        })
     }
 
     /// 把圖片設成該頁背景，回傳 rId。
