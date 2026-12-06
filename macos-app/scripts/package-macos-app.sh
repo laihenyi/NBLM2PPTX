@@ -106,10 +106,10 @@ if [[ "$SANDBOXED" -gt 0 ]]; then
   # 分開輸出目錄：appstore／sandbox-test 的二進位不能混進其他產物
   if [[ "$APP_STORE" -eq 1 ]]; then
     TARGET_DIR="$ROOT/target/appstore"
-    FEATURES=(--features appstore)
+    FEATURES=(--no-default-features --features appstore)
   else
     TARGET_DIR="$ROOT/target/sandbox-test"
-    FEATURES=(--features sandbox-test)
+    FEATURES=(--no-default-features --features sandbox-test)
   fi
 else
   BUILD="$VERSION"
