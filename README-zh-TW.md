@@ -23,7 +23,7 @@
 - **原生形狀與表格**：自動偵測框線卡片與格線表格，轉為 PowerPoint 原生圓角形狀與可編輯 `<a:tbl>` 表格
 - **去字與去浮水印**：只擦文字筆畫與浮水印；平坦背景平滑還原，有紋理背景交給本機 LaMa 模型重建（macOS 支援 CoreML GPU 加速）
 - **物件切出與向量化**：結合連通元件與 MobileSAM 框提示加上 1px 全解析度貼邊收斂，切出可移動圖片；扁平色塊圖示自動同時嵌入無損 SVG 與相容 PNG
-- **選配雲端極致模式（BYOK，僅獨立下載版／CLI）**：預設 100% 離線；可在「進階設定」選填個人 Gemini API Key 啟用語意校對或複雜背景生成式修補（Mac App Store 沙盒版完全不含雲端選項）
+- **選配雲端圖層模式（BYOK，App Store 版與獨立版都提供）**：預設 100% 離線。在「進階設定」勾選「用 Nano Banana 3 拆解圖層」，由 Google Gemini（Nano Banana 3）把每頁拆成可個別編輯的圖層（只套用在物件版）。需自備已開通計費的 Gemini API Key；啟用前會顯示資料傳送說明並取得你的同意。舊的語意校對與生成式背景修補改為僅指令列提供
 - **系統需求**：
   - macOS：Apple Silicon；macOS 12 以上支援 GPU 加速；首次啟動下載模型（約 253 MB）
   - Windows：Windows 10 (1803+) / Windows 11 (64-bit)，需安裝系統中文或英文 OCR 語言套件；首次啟動下載模型（約 253 MB，存於 `%LOCALAPPDATA%\n2p`）

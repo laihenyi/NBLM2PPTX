@@ -21,7 +21,7 @@
 - **离线 OCR**：macOS 使用内置 Apple Vision；Windows 使用内置 `Windows.Media.Ocr`（支持多栏顺序与竖排中文检测）
 - **富文本与原生形状**：保留多色文字、荧光笔高亮、粗体、项目符号、竖排中文，并自动识别边框卡片与表格输出为原生 PowerPoint 形状与表格
 - **去字与对象提取**：笔画级擦除配合本地 LaMa 模型重建；MobileSAM 框提示 + 1px 边缘收敛分离独立对象，扁平图标自动双轨嵌入 SVG + PNG
-- **可选云端极致模式（BYOK，仅独立下载版／CLI）**：默认完全离线，可在高级设置填入个人 Gemini API Key 启用语义校对与生成式背景修补（Mac App Store 沙盒版不含云端选项）
+- **可选云端图层模式（BYOK，App Store 版与独立版均提供）**：默认完全离线。在高级设置勾选「用 Nano Banana 3 拆解圖層」，由 Google Gemini（Nano Banana 3）把每页拆成可分别编辑的图层（仅适用于对象版）。需自备已开通计费的 Gemini API Key；启用前会显示数据传送说明并征得你的同意。旧的语义校对与生成式背景修补改为仅命令行提供
 - **系统需求**：Apple Silicon macOS 12+，或 Windows 10 (1803+) / Windows 11 (64-bit)；首次运行下载本地模型（约 253 MB）
 
 构建、命令行用法与设计笔记见 [`macos-app/README.md`](macos-app/README.md)；第三方许可见 [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md)。

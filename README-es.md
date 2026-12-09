@@ -21,7 +21,7 @@ Convierte PDFs exportados de NotebookLM en presentaciones PPTX con **fondos limp
 - **OCR local**: Apple Vision en macOS y `Windows.Media.Ocr` en Windows
 - **Texto enriquecido, tarjetas y tablas nativas**: conserva colores, resaltados, negrita, viñetas y texto vertical, y convierte tarjetas con borde y tablas en formas/tablas nativas de PowerPoint
 - **Extracción de objetos de precisión**: propuestas de primer plano + MobileSAM + ajuste de 1px, con incrustación dual SVG + PNG para iconos planos
-- **Modo Nube opcional (BYOK, solo versión independiente/CLI)**: 100% sin conexión por defecto; opcionalmente añade tu propia clave API de Gemini en Ajustes avanzados (excluido en la edición Mac App Store)
+- **Modo de capas en la nube opcional (BYOK, en la edición Mac App Store y en la independiente)**: 100% sin conexión por defecto. Marca «用 Nano Banana 3 拆解圖層» en Ajustes avanzados para que Google Gemini (Nano Banana 3) divida cada página en capas editables por separado (solo en la versión con objetos). Requiere tu propia clave API de Gemini con facturación activada; antes de activarlo, la app muestra un aviso sobre el envío de datos y pide tu consentimiento. El refinamiento semántico y el relleno generativo de fondos anteriores ahora solo están disponibles en la línea de comandos
 - **Requisitos**: macOS 12+ (Apple Silicon) o Windows 10 (1803+) / Windows 11 (64 bits); los modelos locales (~253 MB) se descargan en el primer inicio
 
 Compilación y uso por CLI: [`macos-app/README.md`](macos-app/README.md). Licencias de terceros: [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md).

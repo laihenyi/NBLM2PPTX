@@ -6,7 +6,7 @@
 - 離線 OCR：`n2p-vision`（macOS 內建 Vision；Windows 內建 `Windows.Media.Ocr`；雙平台皆支援直排中文回退偵測）
 - 去字、去水印與物件分析：`n2p-image`（筆畫級遮罩、多色與螢光筆偵測、LaMa 紋理重建、框線卡片與表格偵測、MobileSAM 框提示 + 1px 全解析度貼邊收斂、vtracer SVG 向量化）
 - PPTX：`n2p-ooxml`（自建 OPC + OOXML 寫入器：富文本、`eaVert` 直排、`AutoShape`、`GroupShape`、`TableShape`、`svgBlip`）、`n2p-build` 直接產生整份簡報
-- 選配雲端極致模式：`n2p-cloud`（BYOK Gemini 語意校對與生成式修補；僅獨立版與 CLI 啟用，`--features appstore` 完全編譯移除）
+- 選配雲端模式：`n2p-cloud`（自備 Gemini API Key。NB3 圖層模式在圖形介面與 CLI 都可用，App Store 版也包含，啟用前須經同意閘門；語意校對與生成式修補僅 CLI）
 - 介面：`n2p-gui`（egui）＋ `n2p-cli`（clap）
 
 部分影像處理與 PDF 模組移植自 [NotebookLM2PPT](https://github.com/elliottzheng/NotebookLM2PPT)（MIT），
@@ -61,7 +61,7 @@ GUI 的預設等於 `--high-res-background`（可在「進階設定」關閉）�
 - 產物：`dist/NBLM2PPTX.app`（bundle id `com.yikai.nblm2pptx`；0.1.1 以前是 NotebookLM2PPT.app／
   `com.yikai.notebooklm2ppt`），只含圖形介面，不含 `n2p` 命令列。
 - Mac App Store 版（cargo feature `appstore`）開啟 App Sandbox（`macos/n2p-appstore.entitlements`）：
-  輸出只能存到使用者在面板選的資料夾（第一次按「開始轉換」時會詢問）；啟動時忽略所有 `N2P_*` 開發用環境變數，並完全停用雲端極致模式 UI 與連線。
+  輸出只能存到使用者在面板選的資料夾（第一次按「開始轉換」時會詢問）；啟動時忽略所有 `N2P_*` 開發用環境變數。雲端模式（NB3 圖層）與獨立版相同：預設關閉，勾選後須先同意資料傳送說明，金鑰存在 macOS 鑰匙圈。
 
 ### 打包成 Windows x64 發行版
 
@@ -105,7 +105,12 @@ n2p convert deck.pdf --pages 1-3 --method onion --work-dir ./work
 # 讓 PowerPoint 自動縮字，並保留高解析度背景
 n2p convert deck.pdf --autofit --high-res-background
 
-# 選配：自備 Gemini API Key 啟用雲端極致模式（語意精修／生成式背景修補）
+# 選配：自備 Gemini API Key，用 Nano Banana 3 把每頁拆成可編輯圖層（需搭配 --extract-objects）
+# 金鑰來源：環境變數 GEMINI_API_KEY，或 App 存入的金鑰（macOS 鑰匙圈）；--cloud-layers 不接受 --gemini-key
+GEMINI_API_KEY="your-key" n2p convert deck.pdf --extract-objects --cloud-layers standard
+n2p convert deck.pdf --extract-objects --cloud-layers fine   # 用 App 存入鑰匙圈的金鑰
+
+# 選配：雲端語意精修／生成式背景修補（僅 CLI）
 GEMINI_API_KEY="your-key" n2p convert deck.pdf --cloud-refine --high-res-background
 GEMINI_API_KEY="your-key" n2p convert deck.pdf --cloud-refine --cloud-inpaint --high-res-background
 ```
@@ -294,7 +299,7 @@ crates/
 ├── n2p-layout/     中立版面模型 + LayoutProvider trait（支援直排、富文本與原生形狀/表格）
 ├── n2p-mineru/     MinerU / Paddle JSON 解析
 ├── n2p-vision/     macOS Vision OCR 與 Windows.Media.Ocr + 直排 CJK 回退偵測
-├── n2p-cloud/      選配 BYOK Gemini 雲端語意精修與生成式背景修補（App Store 版停用）
+├── n2p-cloud/      選配 BYOK Gemini：NB3 圖層模式（GUI／CLI，含 App Store 版）、語意精修與生成式背景修補（僅 CLI）
 ├── n2p-ooxml/      OPC / XML DOM / p:sp / p:pic / p:bg / Group / Table / svgBlip / merge
 ├── n2p-build/      版面 + 影像 → PPTX（內嵌空白範本）
 ├── n2p-pipeline/   流程編排

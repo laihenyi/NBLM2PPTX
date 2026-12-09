@@ -21,7 +21,7 @@ NotebookLM からエクスポートした PDF を、**背景画像・ネイテ�
 - **オフライン OCR**：macOS は Apple Vision、Windows は内蔵 `Windows.Media.Ocr` を使用（縦書き補完対応）
 - **リッチテキスト＆ネイティブ図形／表**：文字色・蛍光マーカー・太字・箇条書き・縦書き（`eaVert`）を保持し、枠線カードや表を PowerPoint ネイティブの図形・表として出力
 - **高精度オブジェクト切り出し**：MobileSAM ボックスプロンプト＋1px 境界スナップで切り出し、フラットアイコンは SVG＋PNG で二重埋め込み
-- **任意 BYOK クラウドモード（単体配布版／CLI のみ）**：既定は完全オフライン。詳細設定で個人の Gemini API キーを入力すると意味補正や背景補完を利用可能（Mac App Store 版には含まれません）
+- **任意のクラウドレイヤーモード（BYOK、Mac App Store 版・単体配布版の両方）**：既定は完全オフライン。詳細設定で「用 Nano Banana 3 拆解圖層」にチェックすると、Google Gemini（Nano Banana 3）が各ページを個別に編集できるレイヤーに分解します（オブジェクト版のみ）。課金を有効にした個人の Gemini API キーが必要で、有効にする前にデータ送信の説明を表示して同意を得ます。従来の意味補正と生成的背景補完はコマンドライン専用になりました
 - **動作要件**：Apple Silicon macOS 12 以降、または Windows 10 (1803+) / Windows 11 (64-bit)。初回起動時にモデル（約 253 MB）をダウンロード
 
 ビルド方法・CLI の使い方：[`macos-app/README.md`](macos-app/README.md)／サードパーティライセンス：[`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md)。

@@ -23,7 +23,7 @@ Convert NotebookLM exported PDFs into PowerPoint presentations with **separated 
 - **Native shapes & tables**: automatically detects bordered cards and grid tables and exports native PowerPoint rounded shapes and editable `<a:tbl>` tables
 - **Text & watermark removal**: stroke-level erasure with smooth flat-background reconstruction and local LaMa inpainting for textured scenes (CoreML GPU acceleration on macOS)
 - **Object extraction & vectorization**: combines connected components with MobileSAM box prompts and full-resolution 1px boundary snapping; flat vector icons embed both scalable SVG and compatible PNG
-- **Optional Cloud Extreme Mode (BYOK, standalone download & CLI only)**: 100% offline by default; optionally enter your own Gemini API key in Advanced Settings for semantic refinement and generative background inpainting (completely excluded from the sandboxed Mac App Store edition)
+- **Optional cloud layers mode (BYOK, in both the Mac App Store and standalone editions)**: 100% offline by default. Check “Split into layers with Nano Banana 3” in Advanced Settings to have Google Gemini (Nano Banana 3) split each page into separately editable layers (object version only). Requires your own Gemini API key with billing enabled; the app shows a data-transfer notice and asks for your consent before turning it on. The older semantic refinement and generative background inpainting are now command-line only
 - **Requirements**:
   - macOS: Apple Silicon; macOS 12+ for GPU acceleration; models (~253 MB) download once on first launch
   - Windows: Windows 10 (1803+) / Windows 11 (64-bit) with system OCR language pack installed; models (~253 MB) download once to `%LOCALAPPDATA%\n2p`
