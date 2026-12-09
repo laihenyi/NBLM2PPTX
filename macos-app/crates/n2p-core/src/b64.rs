@@ -1,6 +1,20 @@
 //! 純 Rust 標準 Base64（RFC 4648）編解碼。
 
-use crate::{Error, Result};
+use std::fmt;
+
+/// Base64 解碼錯誤。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Base64Error(pub String);
+
+impl fmt::Display for Base64Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Base64 解碼失敗：{}", self.0)
+    }
+}
+
+impl std::error::Error for Base64Error {}
+
+type Result<T> = std::result::Result<T, Base64Error>;
 
 const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -57,7 +71,7 @@ pub fn decode(input: &str) -> Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     if !filtered.len().is_multiple_of(4) {
-        return Err(Error::Base64(format!(
+        return Err(Base64Error(format!(
             "長度不是 4 的倍數（{}）",
             filtered.len()
         )));
@@ -67,33 +81,33 @@ pub fn decode(input: &str) -> Result<Vec<u8>> {
     for (idx, chunk) in filtered.chunks_exact(4).enumerate() {
         let is_last = idx + 1 == chunk_count;
         let a = decode_val(chunk[0])
-            .ok_or_else(|| Error::Base64(format!("不合法的字元：0x{:02x}", chunk[0])))?;
+            .ok_or_else(|| Base64Error(format!("不合法的字元：0x{:02x}", chunk[0])))?;
         let b = decode_val(chunk[1])
-            .ok_or_else(|| Error::Base64(format!("不合法的字元：0x{:02x}", chunk[1])))?;
+            .ok_or_else(|| Base64Error(format!("不合法的字元：0x{:02x}", chunk[1])))?;
         if chunk[2] == b'=' {
             if !is_last || chunk[3] != b'=' {
-                return Err(Error::Base64("填充字元位置不正確".into()));
+                return Err(Base64Error("填充字元位置不正確".into()));
             }
             if (b & 0x0F) != 0 {
-                return Err(Error::Base64("結尾非零填充位元".into()));
+                return Err(Base64Error("結尾非零填充位元".into()));
             }
             out.push((a << 2) | (b >> 4));
         } else if chunk[3] == b'=' {
             if !is_last {
-                return Err(Error::Base64("填充字元只能出現在結尾".into()));
+                return Err(Base64Error("填充字元只能出現在結尾".into()));
             }
             let c = decode_val(chunk[2])
-                .ok_or_else(|| Error::Base64(format!("不合法的字元：0x{:02x}", chunk[2])))?;
+                .ok_or_else(|| Base64Error(format!("不合法的字元：0x{:02x}", chunk[2])))?;
             if (c & 0x03) != 0 {
-                return Err(Error::Base64("結尾非零填充位元".into()));
+                return Err(Base64Error("結尾非零填充位元".into()));
             }
             out.push((a << 2) | (b >> 4));
             out.push((b << 4) | (c >> 2));
         } else {
             let c = decode_val(chunk[2])
-                .ok_or_else(|| Error::Base64(format!("不合法的字元：0x{:02x}", chunk[2])))?;
+                .ok_or_else(|| Base64Error(format!("不合法的字元：0x{:02x}", chunk[2])))?;
             let d = decode_val(chunk[3])
-                .ok_or_else(|| Error::Base64(format!("不合法的字元：0x{:02x}", chunk[3])))?;
+                .ok_or_else(|| Base64Error(format!("不合法的字元：0x{:02x}", chunk[3])))?;
             out.push((a << 2) | (b >> 4));
             out.push((b << 4) | (c >> 2));
             out.push((c << 6) | d);

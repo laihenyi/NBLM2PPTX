@@ -1,0 +1,294 @@
+//! `n2p-svgscene` 解析測試：每個測試讀一份手寫合成 fixture。
+
+use n2p_svgscene::{
+    Clip, Geom, Item, Paint, PathCmd, RectF, Scene, SceneError, TextAnchor, TextItem, parse,
+};
+
+fn fixture(name: &str) -> String {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("讀取 {path}：{e}"))
+}
+
+fn scene(name: &str) -> Scene {
+    parse(&fixture(name)).unwrap_or_else(|e| panic!("{name} 解析失敗：{e}"))
+}
+
+fn items(scene: &Scene) -> Vec<&Item> {
+    scene.layers.iter().flat_map(|l| l.items.iter()).collect()
+}
+
+fn texts(scene: &Scene) -> Vec<&TextItem> {
+    items(scene)
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Text(t) => Some(t),
+            _ => None,
+        })
+        .collect()
+}
+
+fn approx(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+#[test]
+fn layers_follow_top_level_groups_in_order() {
+    let s = scene("layers.svg");
+    let ids: Vec<&str> = s.layers.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(ids, ["bg", "card", "title"]);
+    assert_eq!(s.view_box, (0.0, 0.0, 100.0, 50.0));
+}
+
+#[test]
+fn items_outside_top_level_groups_go_to_root_layer() {
+    let s = scene("loose_items.svg");
+    let ids: Vec<&str> = s.layers.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(ids, ["root", "top"]);
+    // 沒有 viewBox 時用 width/height。
+    assert_eq!(s.view_box, (0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
+fn raster_rect_comes_from_attributes_not_pixels() {
+    let s = scene("raster.svg");
+    let Item::Raster(r) = items(&s)[0] else {
+        panic!("應為 Raster")
+    };
+    assert_eq!(
+        r.rect,
+        RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0
+        }
+    );
+    assert_eq!(r.mime, "image/png");
+    let img = r.decode().unwrap();
+    assert_eq!((img.width(), img.height()), (4, 2));
+    assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 128]);
+}
+
+#[test]
+fn nested_transforms_accumulate() {
+    let s = scene("transforms.svg");
+    let Item::Shape(shape) = items(&s)[0] else {
+        panic!("應為 Shape")
+    };
+    let Geom::Rect { rect, .. } = &shape.geom else {
+        panic!("應為 Rect：{:?}", shape.geom)
+    };
+    assert!(approx(rect.x, 20.0) && approx(rect.y, 20.0));
+    assert!(approx(rect.w, 2.0) && approx(rect.h, 2.0));
+}
+
+#[test]
+fn rect_rx_is_kept() {
+    let s = scene("rect_rx.svg");
+    let Item::Shape(shape) = items(&s)[0] else {
+        panic!("應為 Shape")
+    };
+    assert!(matches!(shape.geom, Geom::Rect { rx, .. } if approx(rx, 12.0)));
+    assert!(matches!(
+        shape.fill,
+        Paint::Solid {
+            rgb: [0x12, 0x34, 0x56],
+            ..
+        }
+    ));
+}
+
+#[test]
+fn arc_becomes_cubics_within_tolerance() {
+    let s = scene("arc.svg");
+    let Item::Shape(shape) = items(&s)[0] else {
+        panic!("應為 Shape")
+    };
+    let Geom::Path(cmds) = &shape.geom else {
+        panic!("應為 Path")
+    };
+    let cubics: Vec<&PathCmd> = cmds
+        .iter()
+        .filter(|c| matches!(c, PathCmd::CubicTo(..)))
+        .collect();
+    assert_eq!(cubics.len(), 2, "半圓應拆成 2 段 90°：{cmds:?}");
+    let PathCmd::CubicTo(.., x, y) = cubics[1] else {
+        unreachable!()
+    };
+    assert!(approx(*x, 100.0) && approx(*y, 0.0));
+    let PathCmd::CubicTo(.., mx, my) = cubics[0] else {
+        unreachable!()
+    };
+    // 順時針（sweep=1）在 y 向下座標系往上（y 為負）經過頂點 (50,-50)。
+    assert!(approx(*mx, 50.0) && approx(*my, -50.0), "中點 ({mx},{my})");
+    assert!(shape.stroke.is_some());
+    assert!(matches!(shape.fill, Paint::None));
+}
+
+#[test]
+fn css_class_sets_font_family_and_weight() {
+    let s = scene("css.svg");
+    let t = texts(&s)[0];
+    let run = &t.lines[0].runs[0];
+    assert_eq!(run.text, "標題");
+    assert_eq!(run.family.as_deref(), Some("Noto Sans TC"));
+    assert_eq!(run.weight, 700);
+    assert!(approx(run.size, 40.0));
+    assert_eq!(run.fill, [0x11, 0x22, 0x33]);
+    assert!(approx(run.letter_spacing, 2.0));
+}
+
+#[test]
+fn css_skips_at_import_rules() {
+    // 同一份 fixture 以 @import 開頭；若沒略過，class 規則不會生效。
+    let s = scene("css.svg");
+    assert_eq!(texts(&s)[0].lines[0].runs[0].weight, 700);
+}
+
+#[test]
+fn tspans_become_separate_lines() {
+    let s = scene("tspans.svg");
+    let t = texts(&s)[0];
+    assert_eq!(t.lines.len(), 2);
+    assert_eq!(t.lines[0].runs[0].text, "第一行");
+    assert_eq!(t.lines[1].runs[0].text, "第二行");
+    assert!(approx(t.lines[0].y, 20.0));
+    assert!(approx(t.lines[1].y, 32.0));
+    assert!(approx(t.lines[1].x, 10.0));
+    assert_eq!(t.anchor, TextAnchor::Start);
+}
+
+#[test]
+fn missing_text_fill_defaults_to_black() {
+    let s = scene("no_fill.svg");
+    let run = &texts(&s)[0].lines[0].runs[0];
+    assert_eq!(run.fill, [0, 0, 0]);
+    assert_eq!(run.weight, 700, "bold 應視為 700");
+}
+
+#[test]
+fn gradient_object_bbox_units_resolve_to_absolute() {
+    let s = scene("gradients.svg");
+    let Item::Shape(shape) = items(&s)[0] else {
+        panic!("應為 Shape")
+    };
+    let Paint::Linear {
+        stops,
+        x1,
+        y1,
+        x2,
+        y2,
+    } = &shape.fill
+    else {
+        panic!("應為 Linear：{:?}", shape.fill)
+    };
+    assert!(approx(*x1, 100.0) && approx(*x2, 300.0));
+    assert!(approx(*y1, 10.0) && approx(*y2, 10.0));
+    assert_eq!(stops.len(), 2);
+    assert_eq!(stops[1].rgb, [0, 0, 255]);
+    assert!((stops[1].alpha - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn gradient_user_space_units_are_absolute() {
+    let s = scene("gradients.svg");
+    let Item::Shape(shape) = items(&s)[1] else {
+        panic!("應為 Shape")
+    };
+    let Paint::Linear { x1, y1, x2, y2, .. } = &shape.fill else {
+        panic!("應為 Linear")
+    };
+    assert!(approx(*x1, 50.0) && approx(*y1, 60.0) && approx(*x2, 70.0) && approx(*y2, 80.0));
+}
+
+#[test]
+fn clip_path_with_rounded_rect_attaches_to_raster() {
+    let s = scene("clip.svg");
+    let Item::Raster(r) = items(&s)[0] else {
+        panic!("應為 Raster")
+    };
+    match &r.clip {
+        Some(Clip::Rect { rect, rx }) => {
+            assert!(approx(rect.x, 10.0) && approx(rect.w, 80.0) && approx(rect.h, 40.0));
+            assert!(approx(*rx, 8.0));
+        }
+        other => panic!("應為圓角矩形裁切：{other:?}"),
+    }
+}
+
+#[test]
+fn unknown_elements_are_reported_sorted() {
+    match parse(&fixture("unknown.svg")) {
+        Err(SceneError::Unsupported(names)) => assert_eq!(names, ["foreignObject", "mask"]),
+        other => panic!("應回報清單外元素：{other:?}"),
+    }
+}
+
+#[test]
+fn text_path_and_use_are_unsupported_for_now() {
+    match parse(&fixture("deferred.svg")) {
+        Err(SceneError::Unsupported(names)) => assert_eq!(names, ["textPath", "use"]),
+        other => panic!("textPath／use 尚未支援：{other:?}"),
+    }
+}
+
+#[test]
+fn opacity_multiplies_down_the_tree() {
+    let s = scene("opacity.svg");
+    let Item::Shape(shape) = items(&s)[0] else {
+        panic!("應為 Shape")
+    };
+    let Paint::Solid { alpha, rgb } = shape.fill else {
+        panic!("應為 Solid")
+    };
+    assert_eq!(rgb, [255, 0, 0]);
+    assert!((alpha - 0.25).abs() < 1e-6, "alpha = {alpha}");
+}
+
+#[test]
+fn polyline_polygon_ellipse_circle_become_paths() {
+    let s = scene("shapes_extra.svg");
+    let all = items(&s);
+    assert_eq!(all.len(), 4);
+    for item in all {
+        let Item::Shape(shape) = item else {
+            panic!("應為 Shape")
+        };
+        assert!(matches!(shape.geom, Geom::Path(_)), "{:?}", shape.geom);
+    }
+}
+
+/// 本機實測 SVG（不進 repo）：每份都應能解析，或只因 textPath／use 回報清單外。
+#[test]
+#[ignore]
+fn probe_svgs_parse_or_report_unsupported() {
+    let dir = std::env::var("N2P_NB3_SVG_DIR").expect("請設定 N2P_NB3_SVG_DIR");
+    let mut files = Vec::new();
+    collect_svgs(std::path::Path::new(&dir), &mut files);
+    assert!(!files.is_empty(), "{dir} 下沒有 .svg");
+    for file in files {
+        let svg = std::fs::read_to_string(&file).unwrap();
+        match parse(&svg) {
+            Ok(scene) => println!("OK   {} 圖層 {}", file.display(), scene.layers.len()),
+            Err(SceneError::Unsupported(names))
+                if names
+                    .iter()
+                    .all(|n| n == "textPath" || n == "use" || n == "mask") =>
+            {
+                println!("略過 {} {names:?}", file.display())
+            }
+            Err(e) => panic!("{}：{e}", file.display()),
+        }
+    }
+}
+
+fn collect_svgs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_svgs(&path, out);
+        } else if path.extension().is_some_and(|e| e == "svg") {
+            out.push(path);
+        }
+    }
+}

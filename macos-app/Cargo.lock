@@ -2506,6 +2506,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "n2p-svgscene"
+version = "0.2.0"
+dependencies = [
+ "image 0.25.9",
+ "n2p-core",
+ "quick-xml 0.42.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "n2p-vision"
 version = "0.2.0"
 dependencies = [

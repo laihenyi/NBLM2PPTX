@@ -10,7 +10,7 @@
 //! 所有 HTTP 請求皆透過系統 `/usr/bin/curl` 與 `0o600` 暫存設定檔傳遞 `x-goog-api-key`
 //! 標頭（絕不出現在命令列參數或 URL 中），且零 C 依賴。
 
-pub mod b64;
+pub use n2p_core::b64;
 pub mod config;
 mod http;
 pub mod inpaint;
@@ -67,6 +67,12 @@ pub enum Error {
         expected: (u32, u32),
         actual: (u32, u32),
     },
+}
+
+impl From<n2p_core::b64::Base64Error> for Error {
+    fn from(error: n2p_core::b64::Base64Error) -> Self {
+        Error::Base64(error.0)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
