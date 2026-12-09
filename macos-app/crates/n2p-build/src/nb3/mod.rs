@@ -425,17 +425,10 @@ fn plan_scene_page(
             }
         }
     }
-    // 背景：滿版圖片，或滿版純色方塊（以它的顏色鋪滿整頁，供物件底下使用）。
-    let bg_full = match &scene.layers[0].items[0] {
-        Item::Raster(bg) => {
-            raster::place_raster(bg, &pmap, w, h).map_err(|e| build_err("背景", &e))?
-        }
-        Item::Shape(Shape {
-            fill: Paint::Solid { rgb, .. },
-            ..
-        }) => RgbaImage::from_pixel(w, h, image::Rgba([rgb[0], rgb[1], rgb[2], 255])),
-        _ => return Err(Nb3Fallback::Quality(QualityFail::NoBackground)),
+    let Item::Raster(bg) = &scene.layers[0].items[0] else {
+        return Err(Nb3Fallback::Quality(QualityFail::NoBackground));
     };
+    let bg_full = raster::place_raster(bg, &pmap, w, h).map_err(|e| build_err("背景", &e))?;
     let bg_rgba = compositor.background(&bg_full);
     let mut background = RgbImage::new(w, h);
     for (x, y, p) in bg_rgba.enumerate_pixels() {
@@ -1148,13 +1141,6 @@ mod tests {
         }
     }
 
-    fn rect_shape_filled(rect: RectF, rgb: [u8; 3]) -> Shape {
-        Shape {
-            fill: Paint::Solid { rgb, alpha: 1.0 },
-            ..rect_shape(rect, 0.0)
-        }
-    }
-
     fn text(t: &str, x: f64, y: f64) -> Item {
         Item::Text(TextItem {
             lines: vec![TextLine {
@@ -1299,8 +1285,7 @@ mod tests {
             view_box: (0.0, 0.0, 960.0, 540.0),
             layers: vec![layer(
                 "card",
-                // 只蓋半頁的方塊不算背景。
-                vec![Item::Shape(rect_shape(rectf(0.0, 0.0, 480.0, 540.0), 0.0))],
+                vec![Item::Shape(rect_shape(rectf(0.0, 0.0, 960.0, 540.0), 0.0))],
             )],
         };
         let (_, report) = build(&scene);
@@ -1835,52 +1820,6 @@ mod tests {
     fn object_below_text_keeps_the_erased_original() {
         let px = object_pixels_where_erase_reaches(false, true);
         assert!(px.iter().all(|&p| !is_nb3_red(p)), "{px:?}");
-    }
-
-    /// 背景是滿版純色方塊：物件底下用方塊的顏色，其他地方取原圖；方塊本身不輸出成向量形狀。
-    #[test]
-    fn solid_rect_background_fills_under_objects() {
-        let paper = Item::Shape(rect_shape_filled(
-            rectf(0.0, 0.0, 960.0, 540.0),
-            [245, 242, 235],
-        ));
-        let scene = Scene {
-            view_box: (0.0, 0.0, 960.0, 540.0),
-            layers: vec![
-                layer("paper", vec![paper]),
-                layer(
-                    "obj",
-                    vec![raster(rectf(100.0, 100.0, 200.0, 100.0), [200, 0, 0, 255])],
-                ),
-            ],
-        };
-        let layout = LayoutPage {
-            size_pt: (960.0, 540.0),
-            ..Default::default()
-        };
-        let mut image = RgbImage::filled(960, 540, [200, 200, 200]);
-        for y in 100..200 {
-            for x in 100..300 {
-                image.set_pixel(x, y, [200, 0, 0]);
-            }
-        }
-        let input = PageInput {
-            layout: &layout,
-            image: &image,
-            scene: Some(&scene),
-        };
-        let plan =
-            plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default(), None).unwrap();
-        assert_eq!(plan.background.pixel(200, 150), [245, 242, 235], "物件底下");
-        assert_eq!(
-            plan.background.pixel(600, 400),
-            [200, 200, 200],
-            "遠離物件處取原圖"
-        );
-        // 背景方塊不輸出成形狀：只剩物件圖層。
-        let ids: Vec<&str> = plan.layers.iter().map(|l| l.id.as_str()).collect();
-        assert_eq!(ids, vec!["obj"]);
-        assert_eq!(plan.layers[0].items.len(), 1);
     }
 
     #[test]
