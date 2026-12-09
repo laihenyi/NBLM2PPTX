@@ -1,7 +1,7 @@
 //! `n2p-svgscene` 解析測試：每個測試讀一份手寫合成 fixture。
 
 use n2p_svgscene::{
-    Clip, Geom, Item, Paint, PathCmd, RectF, Scene, SceneError, TextAnchor, TextItem, parse,
+    Clip, Effect, Geom, Item, Paint, PathCmd, RectF, Scene, SceneError, TextAnchor, TextItem, parse,
 };
 
 fn fixture(name: &str) -> String {
@@ -224,11 +224,137 @@ fn unknown_elements_are_reported_sorted() {
     }
 }
 
+fn shape_at(scene: &Scene, layer: &str) -> n2p_svgscene::Shape {
+    let l = scene.layers.iter().find(|l| l.id == layer).expect("圖層");
+    match &l.items[0] {
+        Item::Shape(s) => s.clone(),
+        other => panic!("應為 Shape：{other:?}"),
+    }
+}
+
 #[test]
-fn text_path_and_use_are_unsupported_for_now() {
-    match parse(&fixture("deferred.svg")) {
-        Err(SceneError::Unsupported(names)) => assert_eq!(names, ["textPath", "use"]),
-        other => panic!("textPath／use 尚未支援：{other:?}"),
+fn drop_shadow_becomes_shadow_effect() {
+    let s = scene("filters.svg");
+    // 圖層 a 有 scale(2)：位移與模糊跟著放大。
+    assert_eq!(
+        shape_at(&s, "a").effect,
+        Some(Effect::Shadow {
+            dx: 2.0,
+            dy: 4.0,
+            blur: 6.0,
+            rgb: [0x11, 0x22, 0x33],
+            alpha: 0.5,
+        })
+    );
+}
+
+#[test]
+fn blur_merge_becomes_glow_effect() {
+    let s = scene("filters.svg");
+    assert_eq!(
+        shape_at(&s, "b").effect,
+        Some(Effect::Glow {
+            radius: 8.0,
+            rgb: [0xfd, 0xf4, 0xdc],
+            alpha: 0.8,
+        })
+    );
+}
+
+#[test]
+fn unknown_filter_keeps_shape_without_effect() {
+    let s = scene("filters.svg");
+    let shape = shape_at(&s, "c");
+    assert_eq!(shape.effect, None);
+    assert!(matches!(
+        shape.fill,
+        Paint::Solid {
+            rgb: [0, 0, 255],
+            ..
+        }
+    ));
+}
+
+#[test]
+fn blur_offset_merge_becomes_shadow_and_group_filter_applies_to_children() {
+    // 子元素的濾鏡認不得時沿用群組的濾鏡。
+    let s = scene("filters.svg");
+    assert_eq!(
+        shape_at(&s, "d").effect,
+        Some(Effect::Shadow {
+            dx: 0.0,
+            dy: 5.0,
+            blur: 10.0,
+            rgb: [0x2a, 0x1d, 0x12],
+            alpha: 0.28,
+        })
+    );
+}
+
+#[test]
+fn text_path_keeps_path_and_text() {
+    let s = scene("text_path.svg");
+    let t = texts(&s);
+    assert_eq!(t.len(), 1);
+    let item = t[0];
+    assert_eq!(
+        item.on_path.as_deref(),
+        Some(&[PathCmd::MoveTo(15.0, 50.0), PathCmd::LineTo(95.0, 50.0)][..]),
+        "路徑套用 <g> 的位移"
+    );
+    assert_eq!(item.anchor, TextAnchor::Middle, "textPath 的 text-anchor");
+    assert_eq!(item.lines.len(), 1);
+    let line = &item.lines[0];
+    assert!(approx(line.x, 0.0) && approx(line.y, 0.0));
+    assert_eq!(line.runs[0].text, "弧形 文字");
+    assert_eq!(line.runs[0].fill, [0x11, 0x22, 0x33]);
+    assert!(approx(line.runs[0].size, 10.0));
+}
+
+#[test]
+fn use_expands_referenced_element_with_offset() {
+    let s = scene("use.svg");
+    let shapes: Vec<_> = items(&s)
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Shape(sh) => Some(sh),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shapes.len(), 2, "defs 裡的原件不輸出");
+    let Geom::Path(cmds) = &shapes[0].geom else {
+        panic!("應為 Path")
+    };
+    assert_eq!(cmds[0], PathCmd::MoveTo(30.0, 24.0));
+    assert!(
+        matches!(
+            shapes[0].fill,
+            Paint::Solid {
+                rgb: [255, 0, 0],
+                ..
+            }
+        ),
+        "fill 從 use 繼承"
+    );
+    let Geom::Path(cmds) = &shapes[1].geom else {
+        panic!("應為 Path")
+    };
+    // transform 先於 x、y：scale(2) · translate(1, 1)。
+    assert_eq!(cmds[0], PathCmd::MoveTo(2.0, 10.0));
+    assert!(matches!(
+        shapes[1].fill,
+        Paint::Solid {
+            rgb: [0, 255, 0],
+            ..
+        }
+    ));
+}
+
+#[test]
+fn cyclic_use_is_invalid() {
+    match parse(&fixture("use_cycle.svg")) {
+        Err(SceneError::Invalid(msg)) => assert!(msg.contains("use"), "{msg}"),
+        other => panic!("循環引用應回傳 Invalid：{other:?}"),
     }
 }
 
@@ -270,11 +396,7 @@ fn probe_svgs_parse_or_report_unsupported() {
         let svg = std::fs::read_to_string(&file).unwrap();
         match parse(&svg) {
             Ok(scene) => println!("OK   {} 圖層 {}", file.display(), scene.layers.len()),
-            Err(SceneError::Unsupported(names))
-                if names
-                    .iter()
-                    .all(|n| n == "textPath" || n == "use" || n == "mask") =>
-            {
+            Err(SceneError::Unsupported(names)) if names.iter().all(|n| n == "mask") => {
                 println!("略過 {} {names:?}", file.display())
             }
             Err(e) => panic!("{}：{e}", file.display()),

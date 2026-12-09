@@ -6,7 +6,8 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::model::{
-    Clip, Geom, Item, Layer, Paint, PathCmd, Raster, RectF, Scene, SceneError, Shape, Stop, Stroke,
+    Clip, Effect, Geom, Item, Layer, Paint, PathCmd, Raster, RectF, Scene, SceneError, Shape, Stop,
+    Stroke,
 };
 use crate::path::{Affine, cmds_bbox, ellipse_cmds, numbers, parse_path, parse_transform};
 use crate::style::{
@@ -181,6 +182,8 @@ const SUPPORTED: &[&str] = &[
     "filter",
     "text",
     "tspan",
+    "textPath",
+    "use",
     "title",
     "desc",
     "metadata",
@@ -483,6 +486,69 @@ impl<'a> Doc<'a> {
             other => Some(Clip::Path(shape_tf.transform_cmds(&other.cmds()))),
         }
     }
+
+    /// 濾鏡效果（`filter="url(#id)"`），位移與模糊依 `tf` 換到場景座標。
+    ///
+    /// - 含 `feDropShadow`：陰影（取第一個）。
+    /// - 含 `feGaussianBlur` 與 `feOffset`：陰影（模糊＋位移＋`feFlood` 色）。
+    /// - 含 `feGaussianBlur` 與 `feMerge`、沒有 `feOffset`：柔光，半徑 = 2 × `stdDeviation`。
+    /// - 其他：`None`。
+    fn effect(&self, value: &str, tf: &Affine) -> Option<Effect> {
+        let id = match parse_color(value)? {
+            ColorVal::Url(id) => id,
+            _ => return None,
+        };
+        let filter = self.el(&id).filter(|f| f.name == "filter")?;
+        let prim = |name: &str| filter.elements().find(|e| e.name == name);
+        let flood = |el: Option<&El>| {
+            let rgb = match el.and_then(|e| e.attr("flood-color")).and_then(parse_color) {
+                Some(ColorVal::Rgb(rgb, _)) => rgb,
+                _ => [0, 0, 0],
+            };
+            let alpha = el
+                .and_then(|e| e.attr("flood-opacity"))
+                .and_then(parse_fraction)
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            (rgb, alpha)
+        };
+        let shadow = |dx: f64, dy: f64, std: f64, (rgb, alpha): ([u8; 3], f32)| {
+            let (dx, dy) = (tf.a * dx + tf.c * dy, tf.b * dx + tf.d * dy);
+            Effect::Shadow {
+                dx,
+                dy,
+                blur: std * tf.mean_scale(),
+                rgb,
+                alpha,
+            }
+        };
+        if let Some(ds) = prim("feDropShadow") {
+            // SVG 預設：dx = dy = stdDeviation = 2。
+            return Some(shadow(
+                ds.num("dx").unwrap_or(2.0),
+                ds.num("dy").unwrap_or(2.0),
+                ds.num("stdDeviation").unwrap_or(2.0),
+                flood(Some(ds)),
+            ));
+        }
+        let blur = prim("feGaussianBlur")?;
+        let std = blur.num("stdDeviation").unwrap_or(0.0);
+        let color = flood(prim("feFlood"));
+        if let Some(off) = prim("feOffset") {
+            return Some(shadow(
+                off.num("dx").unwrap_or(0.0),
+                off.num("dy").unwrap_or(0.0),
+                std,
+                color,
+            ));
+        }
+        prim("feMerge")?;
+        Some(Effect::Glow {
+            radius: std * 2.0 * tf.mean_scale(),
+            rgb: color.0,
+            alpha: color.1,
+        })
+    }
 }
 
 // ── 幾何 ────────────────────────────────────────────────────────────────────
@@ -491,14 +557,14 @@ const GEOMETRY: &[&str] = &[
     "rect", "path", "line", "polyline", "polygon", "ellipse", "circle",
 ];
 
-enum LocalGeom {
+pub(crate) enum LocalGeom {
     Rect { rect: RectF, rx: f64 },
     Path(Vec<PathCmd>),
     Line(f64, f64, f64, f64),
 }
 
 impl LocalGeom {
-    fn cmds(&self) -> Vec<PathCmd> {
+    pub fn cmds(&self) -> Vec<PathCmd> {
         match self {
             LocalGeom::Rect { rect, rx } if *rx > 0.0 => rounded_rect_cmds(rect, *rx),
             LocalGeom::Rect { rect, .. } => vec![
@@ -597,7 +663,7 @@ fn points_cmds(raw: &str, close: bool) -> Option<Vec<PathCmd>> {
     Some(out)
 }
 
-fn local_geom(el: &El) -> Option<LocalGeom> {
+pub(crate) fn local_geom(el: &El) -> Option<LocalGeom> {
     let n = |k: &str| el.num(k).unwrap_or(0.0);
     match el.name.as_str() {
         "rect" => {
@@ -677,8 +743,15 @@ pub(crate) struct Ctx {
     pub tf: Affine,
     pub opacity: f32,
     pub clip: Option<Clip>,
+    /// 最近一個認得的濾鏡效果（群組的濾鏡套到子元素）。
+    pub effect: Option<Effect>,
     pub inherited: Props,
+    /// 正在展開的 `use` 目標 id，用來偵測循環引用。
+    pub uses: Vec<String>,
 }
+
+/// `use` 巢狀展開的上限。
+const MAX_USE_DEPTH: usize = 16;
 
 fn opacity_of(p: &Props, key: &str) -> f32 {
     p.get(key)
@@ -707,11 +780,17 @@ fn walk(doc: &Doc<'_>, el: &El, ctx: &Ctx, out: &mut Vec<Item>) -> Result<(), Sc
         Some(v) if v.trim() != "none" => doc.clip(v, &tf).or_else(|| ctx.clip.clone()),
         _ => ctx.clip.clone(),
     };
+    let effect = props
+        .get("filter")
+        .and_then(|v| doc.effect(v, &tf))
+        .or(ctx.effect);
     let here = Ctx {
         tf,
         opacity,
         clip,
+        effect,
         inherited: props,
+        uses: ctx.uses.clone(),
     };
     match el.name.as_str() {
         "g" | "svg" => {
@@ -719,12 +798,40 @@ fn walk(doc: &Doc<'_>, el: &El, ctx: &Ctx, out: &mut Vec<Item>) -> Result<(), Sc
                 walk(doc, child, &here, out)?;
             }
         }
+        "use" => expand_use(doc, el, here, out)?,
         "image" => out.extend(raster(el, &here).map(Item::Raster)),
         "text" => out.extend(crate::text::build_text(doc, el, &here).map(Item::Text)),
         name if GEOMETRY.contains(&name) => out.extend(shape(doc, el, &here).map(Item::Shape)),
         _ => {}
     }
     Ok(())
+}
+
+/// 展開 `<use>`：等同一個 `<g>`（帶 `use` 的樣式與 `transform`，再位移 `x`、`y`）包住參照元素的副本。
+fn expand_use(
+    doc: &Doc<'_>,
+    el: &El,
+    mut here: Ctx,
+    out: &mut Vec<Item>,
+) -> Result<(), SceneError> {
+    let Some(href) = el.href() else {
+        return Ok(());
+    };
+    let id = href.trim().trim_start_matches('#').to_owned();
+    if here.uses.contains(&id) || here.uses.len() >= MAX_USE_DEPTH {
+        return Err(SceneError::Invalid(format!("use 循環引用：#{id}")));
+    }
+    let Some(target) = doc.el(&id) else {
+        return Ok(());
+    };
+    let (x, y) = (el.num("x").unwrap_or(0.0), el.num("y").unwrap_or(0.0));
+    here.tf = here.tf.then(&Affine {
+        e: x,
+        f: y,
+        ..Affine::IDENTITY
+    });
+    here.uses.push(id);
+    walk(doc, target, &here, out)
 }
 
 fn shape(doc: &Doc<'_>, el: &El, ctx: &Ctx) -> Option<Shape> {
@@ -776,7 +883,7 @@ fn shape(doc: &Doc<'_>, el: &El, ctx: &Ctx) -> Option<Shape> {
         fill,
         stroke,
         opacity: ctx.opacity,
-        effect: None,
+        effect: ctx.effect,
     })
 }
 
@@ -838,7 +945,9 @@ pub fn parse(svg: &str) -> Result<Scene, SceneError> {
         tf: Affine::IDENTITY,
         opacity: opacity_of(&root_props, "opacity"),
         clip: None,
+        effect: None,
         inherited: root_props,
+        uses: Vec::new(),
     };
 
     let mut layers: Vec<Layer> = Vec::new();

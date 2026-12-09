@@ -1,11 +1,12 @@
 //! `<text>`／`<tspan>` → [`TextItem`]。
 //!
 //! 換行規則：帶 `x`、`y` 屬性或非零 `dy` 的 `tspan` 開始新的一行；其他 `tspan` 只切換文字樣式。
+//! `textPath`：記下參照路徑（場景座標），整段文字只有一行，起點設為 (0, 0)。
 //! 空白依 SVG 預設（`xml:space="default"`）收合：換行與 Tab 視為空白，連續空白只留一個，行首行尾去除。
 
 use crate::model::{Paint, TextAnchor, TextItem, TextLine, TextRunSpec};
-use crate::parse::{Ctx, Doc, El, N, Props};
-use crate::path::Affine;
+use crate::parse::{Ctx, Doc, El, N, Props, local_geom};
+use crate::path::{Affine, parse_transform};
 use crate::style::{ColorVal, first_family, parse_color, parse_number, parse_weight};
 
 /// 預設字級（CSS `medium`）。
@@ -18,6 +19,29 @@ struct Builder {
     x: f64,
     y: f64,
     runs: Vec<TextRunSpec>,
+    /// `textPath` 參照的路徑（場景座標）與它的 `text-anchor`。
+    on_path: Option<Vec<crate::model::PathCmd>>,
+    path_anchor: Option<TextAnchor>,
+}
+
+fn anchor_of(props: &Props) -> TextAnchor {
+    match props.get("text-anchor").map(|a| a.trim()) {
+        Some("middle") => TextAnchor::Middle,
+        Some("end") => TextAnchor::End,
+        _ => TextAnchor::Start,
+    }
+}
+
+/// `textPath` 參照的路徑，套用文字的座標轉換與路徑自身的 `transform`。
+fn path_of(doc: &Doc<'_>, text_path: &El, tf: &Affine) -> Option<Vec<crate::model::PathCmd>> {
+    let target = doc
+        .ids
+        .get(text_path.href()?.trim().trim_start_matches('#'))?;
+    let tf = match target.attr("transform").and_then(parse_transform) {
+        Some(own) => tf.then(&own),
+        None => *tf,
+    };
+    Some(tf.transform_cmds(&local_geom(target)?.cmds()))
 }
 
 impl Builder {
@@ -149,6 +173,17 @@ fn walk_children(doc: &Doc<'_>, el: &El, props: &Props, scale: f64, b: &mut Buil
                     b.push(run);
                 }
             }
+            N::El(child) if child.name == "textPath" => {
+                let child_props = doc.props(child, props);
+                if hidden(&child_props) {
+                    continue;
+                }
+                if b.on_path.is_none() {
+                    b.on_path = path_of(doc, child, &b.tf);
+                    b.path_anchor = Some(anchor_of(&child_props));
+                }
+                walk_children(doc, child, &child_props, scale, b);
+            }
             N::El(child) if child.name == "tspan" => {
                 let child_props = doc.props(child, props);
                 if hidden(&child_props) {
@@ -173,23 +208,34 @@ fn walk_children(doc: &Doc<'_>, el: &El, props: &Props, scale: f64, b: &mut Buil
 /// 把一個 `<text>` 轉成 [`TextItem`]；沒有可見文字時回傳 `None`。`ctx.inherited` 是 `<text>` 自身的計算樣式。
 pub(crate) fn build_text(doc: &Doc<'_>, el: &El, ctx: &Ctx) -> Option<TextItem> {
     let props = &ctx.inherited;
-    let anchor = match props.get("text-anchor").map(|a| a.trim()) {
-        Some("middle") => TextAnchor::Middle,
-        Some("end") => TextAnchor::End,
-        _ => TextAnchor::Start,
-    };
     let mut b = Builder {
         tf: ctx.tf,
         lines: Vec::new(),
         x: first_num(el, "x").unwrap_or(0.0) + first_num(el, "dx").unwrap_or(0.0),
         y: first_num(el, "y").unwrap_or(0.0) + first_num(el, "dy").unwrap_or(0.0),
         runs: Vec::new(),
+        on_path: None,
+        path_anchor: None,
     };
     walk_children(doc, el, props, ctx.tf.mean_scale(), &mut b);
     b.flush();
-    (!b.lines.is_empty()).then_some(TextItem {
-        lines: b.lines,
+    if b.lines.is_empty() {
+        return None;
+    }
+    let anchor = b.path_anchor.unwrap_or_else(|| anchor_of(props));
+    let mut lines = b.lines;
+    if b.on_path.is_some() {
+        // 沿路徑的文字只有一行：把所有片段併成一行，起點設為 (0, 0)。
+        let runs = lines.drain(..).flat_map(|l| l.runs).collect();
+        lines.push(TextLine {
+            x: 0.0,
+            y: 0.0,
+            runs,
+        });
+    }
+    Some(TextItem {
+        lines,
         anchor,
-        on_path: None,
+        on_path: b.on_path,
     })
 }

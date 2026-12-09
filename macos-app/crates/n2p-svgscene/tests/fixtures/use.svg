@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs><g id="icon"><path d="M0,4 L10,4 L10,0 Z"/></g></defs>
+  <g id="l"><use href="#icon" x="30" y="20" fill="#ff0000"/><use xlink:href="#icon" xmlns:xlink="http://www.w3.org/1999/xlink" transform="scale(2)" x="1" y="1" fill="#00ff00"/></g>
+</svg>
