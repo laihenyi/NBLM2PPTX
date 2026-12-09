@@ -5,8 +5,10 @@ use n2p_core::{BBox, RgbImage};
 use n2p_image::Mask;
 use n2p_image::composite::{DEFAULT_FEATHER_PX, composite_feathered};
 
-/// 遮擋與文字遮罩的外擴量：羽化寬度再多 2 px（反鋸齒邊）。
+/// 遮擋與文字遮罩外擴量的下限：羽化寬度再多 2 px（反鋸齒邊）。
 pub(crate) const COVER_MARGIN_PX: u32 = DEFAULT_FEATHER_PX + 2;
+/// 外擴量占頁寬的比例。NB3 重畫的形狀與原圖手繪外框會差幾個像素（實測 4300 px 寬的頁面約 9 px）。
+const COVER_MARGIN_RATIO: f64 = 0.005;
 
 fn alpha_at(img: &RgbaImage, x: u32, y: u32) -> u8 {
     img.get_pixel_checked(x, y).map_or(0, |p| p[3])
@@ -22,22 +24,27 @@ fn in_mask(mask: &Mask, x: u32, y: u32) -> bool {
 /// - 物件：alpha 為 255、不在文字遮罩、且上方沒有任何圖層蓋住 → 取原圖，其餘取 NB3。
 /// - 背景：沒有任何物件或形狀蓋住、且不在文字遮罩 → 取原圖，其餘取 NB3。
 /// - 交界在 NB3 一側羽化（[`DEFAULT_FEATHER_PX`]）；alpha 一律沿用 NB3。
-/// - 遮擋範圍與文字遮罩各外擴 [`COVER_MARGIN_PX`]：羽化帶因此落在上層外框之外，
-///   使用者移開上層物件、形狀或文字時，底下不會留下原圖的殘影。
+/// - 遮擋範圍與文字遮罩各外擴頁寬的 0.5%（至少 [`COVER_MARGIN_PX`]）：羽化帶因此落在上層外框之外，
+///   NB3 形狀與原圖外框的小偏差也被蓋住；使用者移開上層物件、形狀或文字時，底下不會留下原圖的殘影。
 pub(crate) struct LayerCompositor<'a> {
     original: &'a RgbImage,
     text_mask: Mask,
+    /// 遮擋與文字遮罩的外擴量（像素）。
+    margin: u32,
     /// 目前處理層之上，是否有任何圖層 alpha > 0。
     covered: Vec<bool>,
 }
 
 impl<'a> LayerCompositor<'a> {
     pub fn new(original: &'a RgbImage, text_mask: &Mask) -> Self {
+        let margin =
+            ((original.width as f64 * COVER_MARGIN_RATIO).round() as u32).max(COVER_MARGIN_PX);
         let mut text_mask = text_mask.clone();
-        text_mask.dilate(COVER_MARGIN_PX);
+        text_mask.dilate(margin);
         Self {
             original,
             text_mask,
+            margin,
             covered: vec![false; (original.width as usize) * (original.height as usize)],
         }
     }
@@ -93,7 +100,7 @@ impl<'a> LayerCompositor<'a> {
     /// 同 [`object`](Self::object)，`layer` 是放在頁面 `(x0, y0)` 的裁切塊。
     pub fn object_at(&mut self, layer: &RgbaImage, x0: u32, y0: u32) -> RgbaImage {
         let out = self.composite(layer, x0, y0, false);
-        let m = COVER_MARGIN_PX;
+        let m = self.margin;
         let (lw, lh) = layer.dimensions();
         let mut footprint = Mask::new(lw + 2 * m, lh + 2 * m);
         for (x, y, p) in layer.enumerate_pixels() {
@@ -108,7 +115,7 @@ impl<'a> LayerCompositor<'a> {
     /// 把 `footprint`（左上角在頁面 `(fx0, fy0)`）外擴後記為遮擋。
     fn mark_covered(&mut self, footprint: &Mask, fx0: i64, fy0: i64) {
         let mut grown = footprint.clone();
-        grown.dilate(COVER_MARGIN_PX);
+        grown.dilate(self.margin);
         let (w, h) = (self.original.width as i64, self.original.height as i64);
         for y in 0..grown.height {
             for x in 0..grown.width {
@@ -289,6 +296,29 @@ mod tests {
                 assert_eq!(a.get_pixel(x + 2, y + 2), b.get_pixel(x, y), "({x},{y})");
             }
         }
+    }
+
+    #[test]
+    fn cover_margin_scales_with_page_width() {
+        // 寬 2000 px 的頁面：外擴 0.5% = 10 px。NB3 形狀與原圖手繪外框差 8 px 時，原圖外框不能漏出來。
+        let (w, h) = (2000, 40);
+        let o = RgbImage::filled(w, h, ORIG);
+        let text = Mask::new(w, h);
+        let mut c = LayerCompositor::new(&o, &text);
+        let mut shape = Mask::new(w, h);
+        for y in 0..h {
+            for x in 0..1000 {
+                shape.set(x, y, true);
+            }
+        }
+        c.occlude(&shape);
+        let bg = c.background(&RgbaImage::from_pixel(
+            w,
+            h,
+            image::Rgba([NB3[0], NB3[1], NB3[2], 255]),
+        ));
+        assert_ne!(px(&bg, 1008, 20), FROM_ORIG, "外擴範圍內不取原圖");
+        assert_eq!(px(&bg, 1030, 20), FROM_ORIG);
     }
 
     #[test]
