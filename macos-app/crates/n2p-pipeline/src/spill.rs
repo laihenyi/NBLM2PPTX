@@ -23,13 +23,13 @@ impl SpillDir {
             .unwrap_or(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = base.join(format!("n2p-nb3-{}-{nanos}-{seq}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
         }
-        builder.create(&path)?;
+        #[cfg(not(unix))]
+        fs::DirBuilder::new().create(&path)?;
         Ok(Self { path })
     }
 
