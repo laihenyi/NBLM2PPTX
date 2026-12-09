@@ -8,7 +8,7 @@ pub(crate) mod quality;
 pub(crate) mod raster;
 pub(crate) mod text;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use image::RgbaImage;
@@ -25,9 +25,9 @@ use n2p_svgscene::{Clip, Effect, Geom, Item, Paint, PathCmd, Scene, Shape};
 use crate::{
     BackgroundResolution, BuildOptions, CustomInpaintHook, EraseRegion, Error, PageInput,
     PageReport, PageSource, Result, TextEnv, TextMode, build_page, build_text_box_and_erase,
-    elements, fonts, prepare_background, resize_to,
+    elements, fonts, resize_to,
 };
-use composite::LayerCompositor;
+use composite::{LayerCompositor, MISALIGN_DIFF};
 use quality::QualityFail;
 use raster::PageMap;
 use text::{AnchoredText, TextSource, rotated_bounds};
@@ -106,9 +106,8 @@ struct ScenePlan {
     /// 整張投影片（pt），背景圖片的位置。
     slide_rect: Rect,
     layers: Vec<PlannedLayer>,
-    /// 只有 Vision 看到的文字（放在最上層）與其擦除範圍。
+    /// 只有 Vision 看到的文字（放在最上層）。
     vision_texts: Vec<TextBox>,
-    vision_erases: Vec<EraseRegion>,
     skipped_text: usize,
 }
 
@@ -155,7 +154,7 @@ pub(crate) fn build_scene_page(
     options: &BuildOptions,
     east_asian_font: Option<&str>,
     latin_font: &str,
-    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
+    mut custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
 ) -> Result<PageReport> {
     let layout = input.layout;
     if layout.size_pt.0 <= 0.0 || layout.size_pt.1 <= 0.0 {
@@ -174,8 +173,8 @@ pub(crate) fn build_scene_page(
         text_autofit: options.text_autofit,
         text_mode: options.text_mode,
     };
-    match plan_scene_page(input, scene, &env, options) {
-        Ok(plan) => emit_scene_page(deck, index, input, plan, options, custom_inpaint),
+    match plan_scene_page(input, scene, &env, options, custom_inpaint.as_deref_mut()) {
+        Ok(plan) => emit_scene_page(deck, index, input, plan, options),
         Err(fallback) => {
             let mut report = build_page(
                 deck,
@@ -199,6 +198,7 @@ fn plan_scene_page(
     scene: &Scene,
     env: &TextEnv<'_>,
     options: &BuildOptions,
+    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
 ) -> std::result::Result<ScenePlan, Nb3Fallback> {
     if !quality::background_ok(scene) {
         return Err(Nb3Fallback::Quality(QualityFail::NoBackground));
@@ -221,37 +221,52 @@ fn plan_scene_page(
     };
 
     // ── 1. 文字：SVG 文字配對 Vision；只有 Vision 看到的照本機方式補上 ──────
-    let mut text_mask = Mask::new(w, h);
+    // 去字一律走本機流程（筆畫遮罩 + LaMa）；Vision 沒涵蓋的 SVG 文字範圍另外擦。
     let mut svg_texts: HashMap<(usize, usize), AnchoredText> = HashMap::new();
     let mut vision_texts = Vec::new();
-    let mut vision_erases: Vec<EraseRegion> = Vec::new();
+    let mut erase_regions: Vec<EraseRegion> = Vec::new();
+    let mut extra_erase = Mask::new(w, h);
     let mut vision_px_boxes: Vec<BBox> = Vec::new();
+    let mut vision_only_blocks: HashSet<usize> = HashSet::new();
     let mut skipped_text = 0usize;
     for anchored in text::anchor_texts(scene, layout, smap.sx, smap.sy, env.scale) {
         if anchored.source == TextSource::VisionOnly {
+            vision_only_blocks.insert(anchored.item_index);
             let block = &layout.blocks[anchored.item_index];
             match build_text_box_and_erase(image, block, image_scale, env) {
                 Some((mut text_box, erases)) => {
                     text_box.name = format!("NB3_vision_text_{}", vision_texts.len() + 1);
                     vision_texts.push(text_box);
                     vision_px_boxes.push(block.bbox.scale(image_scale).clamp(w as i64, h as i64));
-                    for erase in &erases {
-                        or_mask(&mut text_mask, &erase.mask);
-                    }
-                    vision_erases.extend(erases);
+                    erase_regions.extend(erases);
                 }
                 None => skipped_text += 1,
             }
         } else {
-            let r = rotated_bounds(anchored.rect, anchored.rot_deg);
-            mark_rect(
-                &mut text_mask,
-                r.left_pt * px_per_pt.0,
-                r.top_pt * px_per_pt.1,
-                r.right_pt * px_per_pt.0,
-                r.bottom_pt * px_per_pt.1,
-            );
+            for &(r, rot) in &anchored.erase_areas {
+                mark_rotated_rect(&mut extra_erase, r, rot, px_per_pt);
+            }
             svg_texts.insert((anchored.layer_index, anchored.item_index), anchored);
+        }
+    }
+    // SVG 文字底下的 Vision 區塊（已配對或被吸收）：照本機流程擦字。
+    // 被判成裝飾而不擦的區塊仍要擦掉，因為 SVG 在那裡放了文字框。
+    for (bi, block) in text::counted_blocks(layout) {
+        if vision_only_blocks.contains(&bi) {
+            continue;
+        }
+        match build_text_box_and_erase(image, block, image_scale, env) {
+            Some((_, erases)) => erase_regions.extend(erases),
+            None => {
+                let b = block.bbox.scale(image_scale).clamp(w as i64, h as i64);
+                mark_rect(
+                    &mut extra_erase,
+                    b.left as f64,
+                    b.top as f64,
+                    b.right as f64,
+                    b.bottom as f64,
+                );
+            }
         }
     }
 
@@ -291,9 +306,17 @@ fn plan_scene_page(
         .map_err(Nb3Fallback::Quality)?;
     drop(object_alpha);
 
-    // ── 4. 原圖像素合成，由上而下 ──────────────────────────────────────────
+    // ── 4. 去字後的原圖；原圖像素合成，由上而下 ──────────────────────────────
+    let erased = erase_text(
+        image,
+        layout.size_pt.0,
+        &erase_regions,
+        &extra_erase,
+        options,
+        custom_inpaint,
+    );
     let font_files = fonts::installed_files();
-    let mut compositor = LayerCompositor::new(image, &text_mask);
+    let mut compositor = LayerCompositor::new(&erased).with_alignment_check(MISALIGN_DIFF);
     let mut planned: HashMap<(usize, usize), PlannedItem> = HashMap::new();
     let order: Vec<(usize, usize)> = scene
         .layers
@@ -396,9 +419,53 @@ fn plan_scene_page(
         slide_rect: Rect::ltrb(0.0, 0.0, env.slide_width_pt, env.slide_height_pt),
         layers,
         vision_texts,
-        vision_erases,
         skipped_text,
     })
+}
+
+/// SVG 幾何外擴的擦除量（像素）：SVG 字框是估算的，多留一點吃掉反鋸齒邊。
+const EXTRA_ERASE_GROW_PX: u32 = 3;
+
+/// 去字：本機流程在原圖上修補（設計文件 §6.5 依停止點 B 決定修改：文字區不取 NB3 像素）。
+/// 文字模式不是擦除、或關閉背景擦除時原圖不動。
+fn erase_text(
+    image: &RgbImage,
+    layout_width_pt: f64,
+    erase_regions: &[EraseRegion],
+    extra: &Mask,
+    options: &BuildOptions,
+    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
+) -> RgbImage {
+    let mut erased = image.clone();
+    if !(options.erase_background_regions && options.text_mode == TextMode::Erase) {
+        return erased;
+    }
+    let mut guard = crate::lama_guard(options);
+    crate::erase_text_regions(
+        &mut erased,
+        layout_width_pt,
+        image.width,
+        options,
+        erase_regions,
+        custom_inpaint,
+        guard.as_mut().and_then(|g| g.as_mut()),
+    );
+    if !extra.is_empty() {
+        let mut mask = extra.clone();
+        mask.dilate(EXTRA_ERASE_GROW_PX);
+        let lama_ok = guard
+            .as_mut()
+            .and_then(|g| g.as_mut())
+            .is_some_and(|engine| engine.inpaint_mask(&mut erased, &mask).is_ok());
+        if !lama_ok {
+            n2p_image::inpaint_mask_in_place(
+                &mut erased,
+                &mask,
+                n2p_image::InpaintMethod::BackgroundSmooth,
+            );
+        }
+    }
+    erased
 }
 
 /// 診斷輸出（`N2P_NB3_DEBUG`）：未配對的 Vision 框，以及設計文件 §6.8 字面版
@@ -440,7 +507,6 @@ fn emit_scene_page(
     input: &PageInput<'_>,
     plan: ScenePlan,
     options: &BuildOptions,
-    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
 ) -> Result<PageReport> {
     let mut report = PageReport {
         skipped_text: plan.skipped_text,
@@ -448,24 +514,8 @@ fn emit_scene_page(
         ..Default::default()
     };
 
-    // 背景：置底圖片（規格 §6.4）。解析度與 JPEG 條件比照本機流程；只有 Vision 看到的文字另外擦掉。
-    let (bg_bytes, bg_ext) =
-        if plan.vision_erases.is_empty() || options.text_mode != TextMode::Erase {
-            encode_background(&plan.background, input.layout.size_pt, options)?
-        } else {
-            let bg_input = PageInput {
-                layout: input.layout,
-                image: &plan.background,
-                scene: None,
-            };
-            let no_objects = BuildOptions {
-                extract_objects: false,
-                ..options.clone()
-            };
-            let (bytes, ext, _) =
-                prepare_background(&bg_input, &no_objects, &plan.vision_erases, custom_inpaint)?;
-            (bytes, ext)
-        };
+    // 背景：置底圖片（規格 §6.4）。解析度與 JPEG 條件比照本機流程；文字已在規劃時擦掉。
+    let (bg_bytes, bg_ext) = encode_background(&plan.background, input.layout.size_pt, options)?;
     deck.insert_picture_at_bottom(index, bg_bytes, bg_ext, plan.slide_rect, "NB3_background")
         .map_err(Error::Ooxml)?;
 
@@ -556,6 +606,34 @@ fn or_mask(dst: &mut Mask, src: &Mask) {
         for x in b.left.max(0)..b.right.max(0) {
             if src.get(x as u32, y as u32) {
                 dst.set(x as u32, y as u32, true);
+            }
+        }
+    }
+}
+
+/// 把繞中心旋轉 `rot_deg` 的矩形（投影片 pt）畫進像素遮罩。
+fn mark_rotated_rect(mask: &mut Mask, r: Rect, rot_deg: f64, px_per_pt: (f64, f64)) {
+    let b = rotated_bounds(r, rot_deg);
+    let (cx, cy) = (
+        (r.left_pt + r.right_pt) / 2.0,
+        (r.top_pt + r.bottom_pt) / 2.0,
+    );
+    let (hw, hh) = (r.width_pt() / 2.0, r.height_pt() / 2.0);
+    let (sin, cos) = rot_deg.to_radians().sin_cos();
+    let x0 = (b.left_pt * px_per_pt.0).floor().max(0.0) as u32;
+    let y0 = (b.top_pt * px_per_pt.1).floor().max(0.0) as u32;
+    let x1 = ((b.right_pt * px_per_pt.0).ceil().max(0.0) as u32).min(mask.width);
+    let y1 = ((b.bottom_pt * px_per_pt.1).ceil().max(0.0) as u32).min(mask.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            // 像素中心換回投影片座標，再反向旋轉到矩形本身的座標系。
+            let (px, py) = (
+                (x as f64 + 0.5) / px_per_pt.0 - cx,
+                (y as f64 + 0.5) / px_per_pt.1 - cy,
+            );
+            let (u, v) = (px * cos + py * sin, -px * sin + py * cos);
+            if u.abs() <= hw && v.abs() <= hh {
+                mask.set(x, y, true);
             }
         }
     }
@@ -1373,7 +1451,7 @@ mod tests {
         };
         let env = test_env();
         let size_of = |options: &BuildOptions| {
-            let plan = plan_scene_page(&input, &scene, &env, options).unwrap();
+            let plan = plan_scene_page(&input, &scene, &env, options, None).unwrap();
             let PlannedItem::Picture { png, .. } = &plan.layers[0].items[0] else {
                 panic!("應為圖片")
             };
@@ -1437,7 +1515,8 @@ mod tests {
             image: &image,
             scene: Some(&scene),
         };
-        let plan = plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default()).unwrap();
+        let plan =
+            plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default(), None).unwrap();
         let PlannedItem::Picture { rect, .. } = &plan.layers[0].items[0] else {
             panic!("應為圖片")
         };
@@ -1483,5 +1562,96 @@ mod tests {
             .map(|(i, _)| &xml[i + 4..i + 8])
             .collect();
         assert!(sizes.contains(&"4000") && sizes.contains(&"2000"), "{xml}");
+    }
+    /// 原圖底色 200，在 `(x0..x1, y0..y1)` 畫深色直條（模擬字形）。
+    fn page_with_strokes(x0: u32, x1: u32, y0: u32, y1: u32) -> RgbImage {
+        let mut img = RgbImage::filled(960, 540, [200, 200, 200]);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if (x - x0) % 8 < 3 {
+                    img.set_pixel(x, y, [30, 30, 30]);
+                }
+            }
+        }
+        img
+    }
+
+    fn near_grey(p: [u8; 3], v: u8) -> bool {
+        p.iter().all(|&c| c.abs_diff(v) <= 20)
+    }
+
+    #[test]
+    fn svg_text_is_erased_from_the_original_not_filled_with_nb3() {
+        // NB3 背景是 250；文字區應由原圖（底色 200）修補，而不是換成 NB3 的顏色。
+        let (scene, layout) = vision_only_page(None);
+        let image = page_with_strokes(104, 640, 78, 102);
+        let input = PageInput {
+            layout: &layout,
+            image: &image,
+            scene: Some(&scene),
+        };
+        let plan =
+            plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default(), None).unwrap();
+        for x in [105, 109, 300, 630] {
+            let p = plan.background.pixel(x, 90);
+            assert!(near_grey(p, 200), "({x},90) = {p:?}");
+        }
+    }
+
+    #[test]
+    fn svg_only_text_area_is_erased_by_svg_geometry() {
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![bg_layer(), layer("t", vec![text("孤單的字", 300.0, 300.0)])],
+        };
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            ..Default::default()
+        };
+        let image = page_with_strokes(302, 426, 278, 300);
+        let input = PageInput {
+            layout: &layout,
+            image: &image,
+            scene: Some(&scene),
+        };
+        let plan =
+            plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default(), None).unwrap();
+        for x in [303, 350, 424] {
+            let p = plan.background.pixel(x, 290);
+            assert!(near_grey(p, 200), "({x},290) = {p:?}");
+        }
+    }
+
+    #[test]
+    fn misaligned_object_takes_nb3_pixels() {
+        // 原圖在物件位置是灰底：NB3 的紅色方塊沒有對上原圖，應保留 NB3 的紅色。
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![
+                bg_layer(),
+                layer(
+                    "obj",
+                    vec![raster(rectf(100.0, 100.0, 200.0, 100.0), [200, 0, 0, 255])],
+                ),
+            ],
+        };
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            ..Default::default()
+        };
+        let image = RgbImage::filled(960, 540, [200, 200, 200]);
+        let input = PageInput {
+            layout: &layout,
+            image: &image,
+            scene: Some(&scene),
+        };
+        let plan =
+            plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default(), None).unwrap();
+        let PlannedItem::Picture { png, .. } = &plan.layers[0].items[0] else {
+            panic!("應為圖片")
+        };
+        let img = image::load_from_memory(png).unwrap().to_rgba8();
+        let c = img.get_pixel(img.width() / 2, img.height() / 2).0;
+        assert_eq!(c, [200, 0, 0, 255]);
     }
 }
