@@ -11,7 +11,7 @@ use n2p_svgscene::{Item, Scene};
 use super::text::{block_text, counted_blocks, normalize};
 
 /// Vision 文字字元至少要有這個比例出現在 SVG 文字裡。
-pub(crate) const MIN_TEXT_COVERAGE: f64 = 0.85;
+pub(crate) const MIN_TEXT_COVERAGE: f64 = 0.80;
 /// 物件不透明區與文字框重疊超過文字框面積的這個比例，視為文字烤進物件。
 pub(crate) const MAX_BAKED_OVERLAP: f64 = 0.30;
 /// 背景圖片至少要覆蓋 viewBox 面積的這個比例。
@@ -165,15 +165,25 @@ mod tests {
     }
 
     #[test]
-    fn coverage_fails_below_85_percent() {
-        let s = scene(vec![text_item("一二三四五六七八", 0.0, 50.0, 20.0)]);
+    fn coverage_fails_below_80_percent() {
+        let s = scene(vec![text_item("一二三四五六七", 0.0, 50.0, 20.0)]);
         let l = layout(vec![block("一二三四五六七八九十", 0, 30, 200, 50)]);
         match check_scene(&s, &l, &[], &[]) {
             Err(QualityFail::TextCoverage { ratio }) => {
-                assert!((ratio - 0.8).abs() < 1e-9, "{ratio}")
+                assert!((ratio - 0.7).abs() < 1e-9, "{ratio}")
             }
             other => panic!("應為 TextCoverage：{other:?}"),
         }
+    }
+
+    /// 停止點 C 校正：涵蓋率 0.84 的頁（10 頁實測中 NB3 的像素差、文字 F1、字級都優於本機）要通過。
+    #[test]
+    fn coverage_of_84_percent_passes() {
+        let vision = "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰";
+        let svg: String = vision.chars().take(21).collect();
+        let s = scene(vec![text_item(&svg, 0.0, 50.0, 20.0)]);
+        let l = layout(vec![block(vision, 0, 30, 500, 50)]);
+        assert_eq!(check_scene(&s, &l, &[], &[]), Ok(()));
     }
 
     #[test]
