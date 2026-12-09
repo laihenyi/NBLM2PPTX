@@ -32,7 +32,8 @@ enum Status {
     },
     Skipped(Plan),
     Failed(String),
-    Cancelled,
+    /// 取消；取消前已有 NB3 花費時附上說明。
+    Cancelled(Option<String>),
 }
 
 struct Row {
@@ -299,7 +300,7 @@ impl App {
                             nb3_report: self.nb3_report(&report),
                         },
                         Outcome::Failed(error) => Status::Failed(error),
-                        Outcome::Cancelled => Status::Cancelled,
+                        Outcome::Cancelled(note) => Status::Cancelled(note),
                     }
                 }
                 Event::Idle => {
@@ -382,7 +383,38 @@ impl App {
     }
 }
 
+impl App {
+    /// 同意畫面或費用確認畫面開著。
+    fn dialog_open(&self) -> bool {
+        #[cfg(feature = "cloud")]
+        return self.consent_dialog || self.confirm.is_some();
+        #[cfg(not(feature = "cloud"))]
+        false
+    }
+
+    /// 刪除已儲存的金鑰並清空欄位。
+    #[cfg(feature = "cloud")]
+    fn delete_key_button(&mut self, ui: &mut egui::Ui) {
+        if ui.button("刪除金鑰").clicked() {
+            match n2p_cloud::clear_saved_key() {
+                Ok(()) => self.settings.gemini_api_key.clear(),
+                Err(error) => {
+                    self.message = Some((ERROR, format!("刪除金鑰失敗：{error}")));
+                }
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
+    /// 轉換中關閉 App：先取消（終止 curl），等工作執行緒清掉暫存再結束。
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.running {
+            self.cancel.store(true, Ordering::Relaxed);
+            worker::wait_for_idle(&self.events_rx, std::time::Duration::from_secs(3));
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
 
@@ -394,7 +426,11 @@ impl eframe::App for App {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() && !self.running {
+        if !dropped.is_empty() && !model::accepts_dropped_files(self.running, self.dialog_open()) {
+            if !self.running {
+                self.message = Some((WARN, "請先關閉對話框再加入檔案。".into()));
+            }
+        } else if !dropped.is_empty() {
             let count = dropped.len();
             let added = model::add_pdfs(&mut self.pdfs, dropped);
             if added < count {
@@ -673,14 +709,7 @@ impl App {
                     {
                         self.message = Some((ERROR, format!("儲存金鑰失敗：{error}")));
                     }
-                    if ui.button("刪除金鑰").clicked() {
-                        match n2p_cloud::clear_saved_key() {
-                            Ok(()) => self.settings.gemini_api_key.clear(),
-                            Err(error) => {
-                                self.message = Some((ERROR, format!("刪除金鑰失敗：{error}")));
-                            }
-                        }
-                    }
+                    self.delete_key_button(ui);
                 });
                 ui.horizontal(|ui| {
                     ui.label("拆解細度");
@@ -701,6 +730,13 @@ impl App {
                             .color(WARN),
                     );
                 }
+            }
+            // 撤回同意後（或舊版搬來的金鑰）仍可刪除金鑰，不必重新同意
+            if !self.settings.nb3_enabled && self.settings.offers_key_deletion() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("已儲存 Gemini API Key").weak());
+                    self.delete_key_button(ui);
+                });
             }
             ui.label(
                 RichText::new("⚠ 需要已開通計費的 Google 帳號；費用由你的帳號支付。")
@@ -923,9 +959,12 @@ impl App {
                             ui.label(name);
                             ui.label(RichText::new(error).color(ERROR));
                         }
-                        Status::Cancelled => {
+                        Status::Cancelled(note) => {
                             ui.label(RichText::new("已取消").color(WARN));
                             ui.label(name);
+                            if let Some(note) = note {
+                                ui.label(RichText::new(note).weak());
+                            }
                         }
                     }
                 });

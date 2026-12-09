@@ -187,7 +187,18 @@ pub fn key_looks_valid(key: &str) -> bool {
     !key.is_empty() && !key.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// 拖入的 PDF 何時加入清單：轉換中或有對話框（同意、費用確認）開著時不加入。
+pub fn accepts_dropped_files(running: bool, dialog_open: bool) -> bool {
+    !running && !dialog_open
+}
+
 impl Settings {
+    /// 有儲存的金鑰時一律提供「刪除金鑰」，不論是否勾選雲端模式。
+    #[cfg(feature = "cloud")]
+    pub fn offers_key_deletion(&self) -> bool {
+        !self.gemini_api_key.trim().is_empty()
+    }
+
     /// 開啟 NB3 但還不能轉換的原因；可以轉換時回傳 `None`。沒有 cloud 的建置一律 `None`。
     pub fn cloud_blocker(&self) -> Option<&'static str> {
         #[cfg(feature = "cloud")]
@@ -303,13 +314,20 @@ pub fn nb3_page_total(
     range: Option<&[usize]>,
     page_count: &mut dyn FnMut(&Path) -> Result<usize, String>,
 ) -> Result<usize, String> {
+    // 重複的頁碼只轉一次（同 pipeline）
+    let range = range.map(|pages| {
+        let mut pages = pages.to_vec();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    });
     let mut sum = 0;
     for (job, plan) in jobs {
         if job.variant != Variant::Objects || *plan != Plan::Convert {
             continue;
         }
         let total = page_count(&job.pdf)?;
-        sum += match range {
+        sum += match &range {
             Some(pages) => pages.iter().filter(|&&p| (1..=total).contains(&p)).count(),
             None => total,
         };
@@ -709,8 +727,32 @@ mod tests {
             |pdf: &Path| -> Result<usize, String> { Ok(if pdf == a.as_path() { 5 } else { 3 }) };
         assert_eq!(nb3_page_total(&jobs, None, &mut count), Ok(5));
         assert_eq!(nb3_page_total(&jobs, Some(&[1, 2, 9]), &mut count), Ok(2));
+        // 重複的頁碼只送一次
+        assert_eq!(nb3_page_total(&jobs, Some(&[2, 1, 2]), &mut count), Ok(2));
         let mut broken = |_: &Path| -> Result<usize, String> { Err("壞掉".into()) };
         assert_eq!(nb3_page_total(&jobs, None, &mut broken), Err("壞掉".into()));
+    }
+
+    /// 撤回同意後仍要能刪除已儲存的金鑰（同意說明與隱私權政策都這樣承諾）。
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn delete_key_is_offered_whenever_a_key_is_stored() {
+        let mut settings = Settings {
+            gemini_api_key: "AQ.saved".into(),
+            ..Settings::default()
+        };
+        assert!(!settings.nb3_enabled);
+        assert!(settings.offers_key_deletion());
+        settings.gemini_api_key = "  ".into();
+        assert!(!settings.offers_key_deletion());
+    }
+
+    /// 同意或費用確認畫面開著時拖入的檔案不加入：確認過的頁數不能在背後變多。
+    #[test]
+    fn dropped_files_wait_while_a_dialog_is_open() {
+        assert!(accepts_dropped_files(false, false));
+        assert!(!accepts_dropped_files(true, false));
+        assert!(!accepts_dropped_files(false, true));
     }
 
     fn layers(
