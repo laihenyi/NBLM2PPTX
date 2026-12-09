@@ -141,6 +141,9 @@ pub struct Nb3Summary {
     pub image_tokens: u64,
     pub other_tokens: u64,
     pub cost_usd: f64,
+    /// 精細模式預掃（文字模型）的 token；價目不同，未計入 `cost_usd`。
+    pub prescan_input_tokens: u64,
+    pub prescan_output_tokens: u64,
 }
 
 /// 轉換進度。頁序皆為 0 起算的「第幾個處理中的頁面」，`total` 是本次處理的頁數。
@@ -234,6 +237,14 @@ pub(crate) fn convert_with_transport(
         if options.nb3_svg_dir.is_some() {
             return Err(Error::Config(
                 "雲端拆圖層不能與 NB3 場景目錄同時使用".into(),
+            ));
+        }
+        // NB3 頁先擦掉原圖文字再放 SVG 文字框；不擦字會疊出兩層字。
+        if options.build.text_mode != n2p_build::TextMode::Erase
+            || !options.build.erase_background_regions
+        {
+            return Err(Error::Config(
+                "雲端拆圖層需要擦除式文字（--text-mode erase）並擦除背景文字".into(),
             ));
         }
         if let Err(error) =
@@ -372,6 +383,9 @@ pub(crate) fn convert_with_transport(
         usage.image_tokens = fetched.usage.image_tokens;
         usage.other_tokens = fetched.usage.other_tokens;
         usage.cost_usd = fetched.usage.cost_usd();
+        usage.prescan_input_tokens = fetched.prescan_usage.prompt_tokens;
+        usage.prescan_output_tokens =
+            fetched.prescan_usage.image_tokens + fetched.prescan_usage.other_tokens;
     }
     let inputs: Vec<PageInput<'_>> = layouts
         .iter()
@@ -413,6 +427,8 @@ pub(crate) fn convert_with_transport(
             image_tokens: usage.image_tokens,
             other_tokens: usage.other_tokens,
             cost_usd: usage.cost_usd,
+            prescan_input_tokens: usage.prescan_input_tokens,
+            prescan_output_tokens: usage.prescan_output_tokens,
             ..nb3_summary(&selected, &scenes, &report.pages)
         }),
     })
@@ -426,7 +442,17 @@ fn load_scene(dir: &Path, page: usize) -> Option<std::result::Result<n2p_svgscen
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => return Some(Err(format!("read: {e}"))),
     };
-    Some(n2p_svgscene::parse(&text).map_err(|e| format!("parse: {e}")))
+    Some(parse_scene(&text))
+}
+
+/// 解析 NB3 SVG。解析器 panic 時轉成該頁退回本機，不中止整份轉換
+///（回應已寫入快取，重跑會讀到同一份）。
+pub(crate) fn parse_scene(text: &str) -> std::result::Result<n2p_svgscene::Scene, String> {
+    match std::panic::catch_unwind(|| n2p_svgscene::parse(text)) {
+        Ok(Ok(scene)) => Ok(scene),
+        Ok(Err(error)) => Err(format!("parse: {error}")),
+        Err(_) => Err("parse: SVG 解析器內部錯誤".to_owned()),
+    }
 }
 
 fn nb3_summary(
@@ -765,6 +791,31 @@ mod tests {
             "{:?}",
             result.err()
         );
+        assert_eq!(t.calls(), 0);
+    }
+
+    /// NB3 頁一律擦掉原圖文字再疊 SVG 文字框；不擦字的模式會疊出兩層字，送出前就拒絕。
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn layers_mode_requires_text_erasing() {
+        use cloud_layers::tests::FakeTransport;
+        let t = FakeTransport::new(|_, _| unreachable!("不應送出"));
+        let modes: [fn(&mut ConvertOptions); 3] = [
+            |o| o.build.text_mode = n2p_build::TextMode::Cover,
+            |o| o.build.text_mode = n2p_build::TextMode::Overlay,
+            |o| o.build.erase_background_regions = false,
+        ];
+        for set in modes {
+            let mut options = layers_options("needs-erase");
+            set(&mut options);
+            let out = temp_out("layers-needs-erase.pptx");
+            let result = convert_with_transport(&example_pdf(), &out, &options, &mut |_| true, &t);
+            assert!(
+                matches!(result, Err(Error::Config(_))),
+                "{:?}",
+                result.err()
+            );
+        }
         assert_eq!(t.calls(), 0);
     }
 

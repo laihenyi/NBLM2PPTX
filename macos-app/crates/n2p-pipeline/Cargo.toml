@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [features]
 default = ["cloud"]
-cloud = ["dep:n2p-cloud"]
+cloud = ["dep:n2p-cloud", "dep:serde_json"]
 
 [dependencies]
 thiserror.workspace = true
@@ -23,6 +23,7 @@ n2p-ooxml = { path = "../n2p-ooxml" }
 n2p-pdf = { path = "../n2p-pdf" }
 n2p-svgscene = { path = "../n2p-svgscene" }
 n2p-vision = { path = "../n2p-vision" }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

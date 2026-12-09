@@ -42,8 +42,27 @@ impl fmt::Debug for CloudLayers {
 /// 全部頁面的拆解結果。
 pub(crate) struct Fetched {
     pub scenes: Vec<SceneSlot>,
-    /// 實際收到回應的呼叫用量（含失敗頁）。
+    /// 實際收到回應的 NB3 呼叫用量（含失敗頁）。
     pub usage: Usage,
+    /// 精細模式預掃（文字模型）的用量；價目不同，不併入 NB3 費用。
+    pub prescan_usage: Usage,
+}
+
+/// 中止時告訴使用者已花多少（其他頁的回應已經計費）。沒有任何用量時回傳 `None`。
+fn spend_note(usage: &Usage, prescan: &Usage) -> Option<String> {
+    let zero = Usage::default();
+    if *usage == zero && *prescan == zero {
+        return None;
+    }
+    let mut note = format!("已收到回應的 NB3 費用約 US${:.4}", usage.cost_usd());
+    if *prescan != zero {
+        note.push_str(&format!(
+            "；預掃 token 輸入 {}、輸出 {}（未計價）",
+            prescan.prompt_tokens,
+            prescan.image_tokens + prescan.other_tokens
+        ));
+    }
+    Some(note)
 }
 
 /// 把頁面縮到寬 [`UPLOAD_WIDTH`]（CatmullRom、維持比例）並編成 PNG。
@@ -81,11 +100,45 @@ enum PageResult {
 /// 工作執行緒回報給主執行緒的事件（進度回呼不能跨執行緒呼叫）。
 enum Event {
     State(usize, LayersState),
-    Finished(usize, PageResult),
+    /// 結果與這一頁預掃的用量。
+    Finished(usize, PageResult, Usage),
 }
 
-/// 送出一頁：精細模式先預掃元素清單；SVG 解析失敗也算退回。
-fn fetch_page(t: &dyn Transport, layers: &CloudLayers, png: &[u8]) -> PageResult {
+/// 停止旗標設下後拒絕送出新請求的傳輸（重試與預掃後的 NB3 請求都會擋下）。
+struct Stoppable<'a> {
+    inner: &'a dyn Transport,
+    stop: &'a AtomicBool,
+}
+
+impl Transport for Stoppable<'_> {
+    fn post(
+        &self,
+        model: &str,
+        api_key: &str,
+        body: &serde_json::Value,
+        policy: &n2p_cloud::RequestPolicy,
+    ) -> std::result::Result<Vec<u8>, n2p_cloud::TransportError> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(n2p_cloud::TransportError::Cancelled);
+        }
+        self.inner.post(model, api_key, body, policy)
+    }
+
+    fn sleep(&self, duration: std::time::Duration) {
+        self.inner.sleep(duration);
+    }
+}
+
+/// 送出一頁：精細模式先預掃元素清單；SVG 解析失敗也算退回。`stop` 設下後不再送出新請求。
+/// 回傳結果與預掃用量。
+fn fetch_page(
+    t: &dyn Transport,
+    stop: &AtomicBool,
+    layers: &CloudLayers,
+    png: &[u8],
+) -> (PageResult, Usage) {
+    let t = &Stoppable { inner: t, stop };
+    let mut prescan = Usage::default();
     let inventory = match layers.config.mode {
         LayersMode::Standard => None,
         LayersMode::Fine => match n2p_cloud::inventory_elements(
@@ -95,32 +148,40 @@ fn fetch_page(t: &dyn Transport, layers: &CloudLayers, png: &[u8]) -> PageResult
             &layers.config,
             png,
         ) {
-            Ok(names) => Some(names),
-            Err(LayersError::Fatal(message)) => return PageResult::Fatal(message),
-            Err(LayersError::Failed(message, _)) => {
+            Ok(inventory) => {
+                prescan = inventory.usage;
+                Some(inventory.names)
+            }
+            Err(LayersError::Fatal(message)) => return (PageResult::Fatal(message), prescan),
+            Err(LayersError::Failed(message, usage)) => {
+                prescan = usage;
+                if stop.load(Ordering::SeqCst) {
+                    return (PageResult::Fallback(message, Usage::default()), prescan);
+                }
                 eprintln!("  ! 元素清單預掃失敗（{message}），這一頁改用標準指令");
                 None
             }
         },
     };
-    match n2p_cloud::fetch_layers(
+    let result = match n2p_cloud::fetch_layers(
         t,
         &layers.api_key,
         &layers.config,
         png,
         inventory.as_deref(),
     ) {
-        Ok(result) => match n2p_svgscene::parse(&result.svg) {
+        Ok(result) => match crate::parse_scene(&result.svg) {
             Ok(scene) => PageResult::Scene {
                 scene: Box::new(scene),
                 usage: result.usage,
                 cached: result.from_cache,
             },
-            Err(error) => PageResult::Fallback(format!("parse: {error}"), result.usage),
+            Err(reason) => PageResult::Fallback(reason, result.usage),
         },
         Err(LayersError::Failed(message, usage)) => PageResult::Fallback(message, usage),
         Err(LayersError::Fatal(message)) => PageResult::Fatal(message),
-    }
+    };
+    (result, prescan)
 }
 
 /// 逐頁送 NB3。`skip[i]` 有值的頁不送出，直接記為退回（例如補白成 16:9 的頁）。
@@ -137,6 +198,7 @@ pub(crate) fn fetch_scenes(
     let fatal: Mutex<Option<String>> = Mutex::new(None);
     let mut scenes: Vec<SceneSlot> = vec![None; total];
     let mut usage = Usage::default();
+    let mut prescan_usage = Usage::default();
     let mut cancelled = false;
 
     std::thread::scope(|scope| {
@@ -154,16 +216,20 @@ pub(crate) fn fetch_scenes(
                         let _ = tx.send(Event::Finished(
                             i,
                             PageResult::Fallback(reason.clone(), Usage::default()),
+                            Usage::default(),
                         ));
                         continue;
                     }
                     let _ = tx.send(Event::State(i, LayersState::Uploading));
-                    let result = match upload_png(&images[i]) {
+                    let (result, prescan) = match upload_png(&images[i]) {
                         Ok(png) => {
                             let _ = tx.send(Event::State(i, LayersState::Waiting));
-                            fetch_page(t, layers, &png)
+                            fetch_page(t, stop, layers, &png)
                         }
-                        Err(error) => PageResult::Fallback(error.to_string(), Usage::default()),
+                        Err(error) => (
+                            PageResult::Fallback(error.to_string(), Usage::default()),
+                            Usage::default(),
+                        ),
                     };
                     if let PageResult::Fatal(message) = &result {
                         stop.store(true, Ordering::SeqCst);
@@ -172,7 +238,7 @@ pub(crate) fn fetch_scenes(
                             .unwrap_or_else(|e| e.into_inner())
                             .get_or_insert_with(|| message.clone());
                     }
-                    let _ = tx.send(Event::Finished(i, result));
+                    let _ = tx.send(Event::Finished(i, result, prescan));
                 }
             });
         }
@@ -182,28 +248,31 @@ pub(crate) fn fetch_scenes(
         for event in rx {
             let (page, state) = match event {
                 Event::State(page, state) => (page, state),
-                Event::Finished(page, result) => match result {
-                    PageResult::Scene {
-                        scene,
-                        usage: page_usage,
-                        cached,
-                    } => {
-                        usage += page_usage;
-                        scenes[page] = Some(Ok(*scene));
-                        let state = if cached {
-                            LayersState::Cached
-                        } else {
-                            LayersState::Done
-                        };
-                        (page, state)
+                Event::Finished(page, result, prescan) => {
+                    prescan_usage += prescan;
+                    match result {
+                        PageResult::Scene {
+                            scene,
+                            usage: page_usage,
+                            cached,
+                        } => {
+                            usage += page_usage;
+                            scenes[page] = Some(Ok(*scene));
+                            let state = if cached {
+                                LayersState::Cached
+                            } else {
+                                LayersState::Done
+                            };
+                            (page, state)
+                        }
+                        PageResult::Fallback(reason, page_usage) => {
+                            usage += page_usage;
+                            scenes[page] = Some(Err(reason));
+                            (page, LayersState::Fallback)
+                        }
+                        PageResult::Fatal(_) => continue,
                     }
-                    PageResult::Fallback(reason, page_usage) => {
-                        usage += page_usage;
-                        scenes[page] = Some(Err(reason));
-                        (page, LayersState::Fallback)
-                    }
-                    PageResult::Fatal(_) => continue,
-                },
+                }
             };
             if !cancelled && !progress(Progress::Layers { page, total, state }) {
                 cancelled = true;
@@ -212,13 +281,25 @@ pub(crate) fn fetch_scenes(
         }
     });
 
+    let spent = spend_note(&usage, &prescan_usage);
     if let Some(message) = fatal.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        let message = match spent {
+            Some(note) => format!("{message}（{note}）"),
+            None => message,
+        };
         return Err(Error::Config(format!("NB3 雲端拆圖層：{message}")));
     }
     if cancelled {
+        if let Some(note) = spent {
+            eprintln!("  ! 已取消雲端拆圖層；{note}");
+        }
         return Err(Error::Cancelled);
     }
-    Ok(Fetched { scenes, usage })
+    Ok(Fetched {
+        scenes,
+        usage,
+        prescan_usage,
+    })
 }
 
 #[cfg(test)]
@@ -440,6 +521,27 @@ pub(crate) mod tests {
         assert!(t.calls() <= 3, "Fatal 後不再取新頁：{}", t.calls());
     }
 
+    /// Fatal 中止時，已收到回應的用量仍要讓使用者知道（其他頁已經計費）。
+    #[test]
+    fn fatal_error_reports_spend_so_far() {
+        let svg = background_only_svg();
+        let first = AtomicUsize::new(0);
+        let t = FakeTransport::new(move |_, _| {
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(nb3_response(Some(&svg)))
+            } else {
+                Err(TransportError::Status(403, "denied".into()))
+            }
+        });
+        let layers = cloud_layers("fatal-spend", LayersMode::Standard);
+        let result = fetch_scenes(&t, &layers, &pages(2), &[None, None], &mut |_| true);
+        let Err(Error::Config(msg)) = result else {
+            panic!("應為 Config 錯誤")
+        };
+        // nb3_response 的用量：100×1.5e-6 + 1000×30e-6 + 50×7.5e-6 = US$0.0305
+        assert!(msg.contains("US$0.0305"), "{msg}");
+    }
+
     #[test]
     fn page_states_end_in_done_cached_or_fallback() {
         let svg = background_only_svg();
@@ -504,6 +606,85 @@ pub(crate) mod tests {
         assert!(
             prompts.iter().any(|p| p.contains("- teacher (center)")),
             "{prompts:?}"
+        );
+    }
+
+    /// 取消後不再送出新的計費請求：逾時的頁不重試。
+    #[test]
+    fn cancel_blocks_the_retry_of_an_in_flight_page() {
+        let t = FakeTransport::new(|_, _| Err(TransportError::Timeout))
+            .with_delay(Duration::from_millis(100));
+        let layers = cloud_layers("cancel-retry", LayersMode::Standard);
+        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |_| false);
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "{:?}",
+            result.err()
+        );
+        assert!(t.calls() <= 1, "取消後仍重試：{} 次", t.calls());
+    }
+
+    /// 取消後不再送出新的計費請求：精細模式預掃完成後不送 NB3。
+    #[test]
+    fn cancel_blocks_the_nb3_request_after_prescan() {
+        let svg = background_only_svg();
+        let t = FakeTransport::new(move |model, _| {
+            if model == n2p_cloud::NB3_MODEL {
+                Ok(nb3_response(Some(&svg)))
+            } else {
+                Ok(
+                    serde_json::to_vec(&json!({"candidates": [{"content": {"parts": [
+                        {"text": "[{\"name\":\"teacher\",\"position\":\"center\"}]"}
+                    ]}}]}))
+                    .unwrap(),
+                )
+            }
+        })
+        .with_delay(Duration::from_millis(100));
+        let layers = cloud_layers("cancel-prescan", LayersMode::Fine);
+        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |_| false);
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "{:?}",
+            result.err()
+        );
+        assert!(t.calls() <= 1, "取消後仍送出 NB3：{} 次", t.calls());
+    }
+
+    /// 預掃（文字模型）的用量另外記，不併入 NB3 費用。
+    #[test]
+    fn prescan_usage_is_kept_apart_from_nb3_cost() {
+        let svg = background_only_svg();
+        let t = FakeTransport::new(move |model, _| {
+            if model == n2p_cloud::NB3_MODEL {
+                Ok(nb3_response(Some(&svg)))
+            } else {
+                Ok(serde_json::to_vec(&json!({
+                    "candidates": [{"content": {"parts": [
+                        {"text": "[{\"name\":\"teacher\",\"position\":\"center\"}]"}
+                    ]}}],
+                    "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}
+                }))
+                .unwrap())
+            }
+        });
+        let layers = cloud_layers("prescan-usage", LayersMode::Fine);
+        let fetched = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |_| true).unwrap();
+        assert_eq!(
+            fetched.prescan_usage,
+            Usage {
+                prompt_tokens: 10,
+                image_tokens: 0,
+                other_tokens: 5
+            }
+        );
+        assert_eq!(
+            fetched.usage,
+            Usage {
+                prompt_tokens: 100,
+                image_tokens: 1000,
+                other_tokens: 50
+            }
         );
     }
 

@@ -367,7 +367,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("找不到雲端快取資料夾（HOME 未設定）"))?,
             },
             api_key: gemini_key("`--cloud-layers`")?,
-            text_model,
+            text_model: text_model.clone(),
         }),
     };
 
@@ -456,6 +456,12 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
                 nb3.prompt_tokens, nb3.image_tokens, nb3.other_tokens
             );
             println!("  費用        US${:.4}", nb3.cost_usd);
+            if nb3.prescan_input_tokens + nb3.prescan_output_tokens > 0 {
+                println!(
+                    "  預掃 token  輸入 {}、輸出 {}（{text_model}，未計入上方費用）",
+                    nb3.prescan_input_tokens, nb3.prescan_output_tokens
+                );
+            }
             println!("  費用只計入已收到回應的呼叫；逾時或中斷的呼叫可能另有計費。");
         }
     }

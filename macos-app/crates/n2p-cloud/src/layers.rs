@@ -75,6 +75,8 @@ pub enum TransportError {
     Status(u16, String),
     /// 其他錯誤（無法執行 curl、連線失敗、讀檔失敗）。
     Io(String),
+    /// 呼叫端已停止送出（取消，或其他頁發生無法繼續的錯誤）；不重試。
+    Cancelled,
 }
 
 /// 送出 `generateContent` 請求的方式。測試以替身注入；計畫二可換成 NSURLSession。
@@ -342,6 +344,9 @@ fn send_cached<T>(
             }
             Err(TransportError::Status(status, message)) => format!("HTTP {status}：{message}"),
             Err(TransportError::Io(message)) => message,
+            Err(TransportError::Cancelled) => {
+                return Err(LayersError::Failed("已停止送出".into(), usage));
+            }
         };
         if attempts >= MAX_ATTEMPTS {
             return Err(LayersError::Failed(
@@ -355,6 +360,15 @@ fn send_cached<T>(
     }
 }
 
+/// 預掃結果：元素清單與這次呼叫的用量（文字模型價目不同，`Usage::cost_usd` 不適用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inventory {
+    /// 「名稱 (位置)」。
+    pub names: Vec<String>,
+    /// 實際收到回應的用量；命中快取時為 0。
+    pub usage: Usage,
+}
+
 /// 「精細」模式的元素清單預掃：文字模型回傳 JSON 元素清單（「名稱（位置）」）。
 ///
 /// 回應同樣快取：重跑時清單不變，NB3 的快取鍵（含清單）才會命中。
@@ -364,7 +378,7 @@ pub fn inventory_elements(
     text_model: &str,
     cfg: &LayersConfig,
     png: &[u8],
-) -> Result<Vec<String>, LayersError> {
+) -> Result<Inventory, LayersError> {
     let body = json!({
         "contents": [{
             "role": "user",
@@ -401,7 +415,10 @@ pub fn inventory_elements(
         parse_inventory,
         "回應沒有元素清單",
     )?;
-    Ok(sent.value)
+    Ok(Inventory {
+        names: sent.value,
+        usage: sent.usage,
+    })
 }
 
 /// 預掃指令：列出每個應該獨立成圖層的元素（不含文字）。
@@ -696,6 +713,15 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_transport_is_not_retried() {
+        let t = FakeTransport::new(vec![Err(TransportError::Cancelled), ok_svg()]);
+        let cfg = temp_cfg("cancelled", LayersMode::Standard);
+        let err = fetch_layers(&t, KEY, &cfg, b"page-cancel", None).unwrap_err();
+        assert!(matches!(err, LayersError::Failed(..)), "{err:?}");
+        assert_eq!(t.calls(), 1);
+    }
+
+    #[test]
     fn auth_error_is_fatal_without_retry() {
         let t = FakeTransport::new(vec![Err(TransportError::Status(
             403,
@@ -945,15 +971,24 @@ mod tests {
             r#"[{"name":"teacher","position":"bottom right"},{"name":"potted plant","position":"center"}]"#,
         ))]);
         let cfg = temp_cfg("inv", LayersMode::Fine);
-        let names = inventory_elements(&t, KEY, "gemini-3.5-flash-lite", &cfg, b"page-j").unwrap();
+        let inv = inventory_elements(&t, KEY, "gemini-3.5-flash-lite", &cfg, b"page-j").unwrap();
         assert_eq!(
-            names,
+            inv.names,
             vec!["teacher (bottom right)", "potted plant (center)"]
         );
+        assert_eq!(
+            inv.usage,
+            Usage {
+                prompt_tokens: 10,
+                image_tokens: 0,
+                other_tokens: 5
+            }
+        );
         assert_eq!(t.models.lock().unwrap()[0], "gemini-3.5-flash-lite");
-        // 重跑時清單不變，NB3 的快取鍵才會命中
+        // 重跑時清單不變，NB3 的快取鍵才會命中；快取不計用量
         let again = inventory_elements(&t, KEY, "gemini-3.5-flash-lite", &cfg, b"page-j").unwrap();
-        assert_eq!(again, names);
+        assert_eq!(again.names, inv.names);
+        assert_eq!(again.usage, Usage::default());
         assert_eq!(t.calls(), 1);
     }
 
