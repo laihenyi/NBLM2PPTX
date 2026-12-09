@@ -1,0 +1,89 @@
+name: Rust
+
+# 桌面版（macos-app/）的自動檢查。
+# macOS：格式、clippy（一般版與 App Store 版）、不含雲端功能的建置、完整測試。
+# Windows：編譯檢查，對應本機的 cargo xwin check。
+# App Store 上架腳本（fastlane/）只在本機，不在這裡跑。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "macos-app/**"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "macos-app/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # 與本機驗證用的版本一致。新版 clippy 會加新規則，升級時另開 PR。
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  macos:
+    name: fmt + clippy + test (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: macos-app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: macos-app
+
+      - name: 格式檢查
+        run: cargo fmt --all --check
+
+      - name: Clippy（一般版）
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy（App Store 版）
+        run: cargo clippy -p n2p-gui --all-targets --no-default-features --features appstore -- -D warnings
+
+      - name: 不含雲端功能的建置
+        run: cargo check -p n2p-gui --no-default-features
+
+      - name: 測試
+        run: cargo test --release --workspace
+
+  windows:
+    name: check (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: macos-app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: macos-app
+
+      - name: 編譯檢查（GUI 與 CLI）
+        run: cargo check -p n2p-gui -p n2p-cli
