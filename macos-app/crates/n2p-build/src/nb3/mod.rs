@@ -1364,16 +1364,7 @@ mod tests {
             image: &image,
             scene: Some(&scene),
         };
-        let env = TextEnv {
-            scale: 1.0,
-            layout_width_pt: 960.0,
-            slide_width_pt: 960.0,
-            slide_height_pt: 540.0,
-            latin_font: "Calibri",
-            east_asian_font: None,
-            text_autofit: false,
-            text_mode: crate::TextMode::Erase,
-        };
+        let env = test_env();
         let size_of = |options: &BuildOptions| {
             let plan = plan_scene_page(&input, &scene, &env, options).unwrap();
             let PlannedItem::Picture { png, .. } = &plan.layers[0].items[0] else {
@@ -1389,5 +1380,61 @@ mod tests {
         let page = size_of(&BuildOptions::default());
         assert_eq!(full, (408, 208), "alpha 外框 400×200 ＋ 4 px");
         assert_eq!(page, (204, 104));
+    }
+    fn test_env() -> TextEnv<'static> {
+        TextEnv {
+            scale: 1.0,
+            layout_width_pt: 960.0,
+            slide_width_pt: 960.0,
+            slide_height_pt: 540.0,
+            latin_font: "Calibri",
+            east_asian_font: None,
+            text_autofit: false,
+            text_mode: crate::TextMode::Erase,
+        }
+    }
+
+    #[test]
+    fn faint_alpha_noise_does_not_inflate_objects_or_cover_background() {
+        // NB3 圖層常帶 alpha≈2 的全畫面雜訊：物件外框不可因此變成整頁，
+        // 整頁背景也不可因此改用 NB3 背景。
+        let mut img = image::RgbaImage::from_pixel(96, 54, image::Rgba([10, 10, 10, 2]));
+        for y in 20..30 {
+            for x in 40..50 {
+                img.put_pixel(x, y, image::Rgba([200, 0, 0, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let noisy = Item::Raster(Raster {
+            mime: "image/png".into(),
+            data_b64: n2p_core::b64::encode(&png),
+            rect: rectf(0.0, 0.0, 960.0, 540.0),
+            clip: None,
+            opacity: 1.0,
+        });
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![bg_layer(), layer("obj", vec![noisy])],
+        };
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            ..Default::default()
+        };
+        // 原圖底色與 NB3 背景（250）不同，才看得出背景取自哪裡。
+        let image = RgbImage::filled(960, 540, [200, 200, 200]);
+        let input = PageInput {
+            layout: &layout,
+            image: &image,
+            scene: Some(&scene),
+        };
+        let plan = plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default()).unwrap();
+        let PlannedItem::Picture { rect, .. } = &plan.layers[0].items[0] else {
+            panic!("應為圖片")
+        };
+        assert!(rect.width_pt() < 200.0 && rect.height_pt() < 200.0, "{rect:?}");
+        assert_eq!(plan.background.pixel(5, 5), [200, 200, 200], "遠離物件處取原圖");
     }
 }

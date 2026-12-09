@@ -234,6 +234,11 @@ pub(crate) fn clip_mask(clip: &Clip, map: &PageMap, w: u32, h: u32) -> Mask {
 }
 
 /// 把內嵌圖片依 `rect` 縮放（CatmullRom）放到 `w×h` 的透明畫布，套用裁切與不透明度。
+/// 低於此值的 alpha 視為透明。NB3 圖層普遍帶全畫面 alpha≈2 的雜訊
+/// （實測每層 16 萬～34 萬像素），會把物件外框撐成整頁、整頁背景都算被蓋住；
+/// 門檻 16（約 6%）時物件外框收斂到實際內容。
+pub(crate) const NOISE_ALPHA: u8 = 16;
+
 pub(crate) fn place_raster(r: &Raster, map: &PageMap, w: u32, h: u32) -> Result<RgbaImage> {
     let x0 = map.x(r.rect.x).round();
     let y0 = map.y(r.rect.y).round();
@@ -262,6 +267,11 @@ pub(crate) fn place_raster(r: &Raster, map: &PageMap, w: u32, h: u32) -> Result<
             } else {
                 p[3] = (p[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
             }
+        }
+    }
+    for p in canvas.pixels_mut() {
+        if p[3] < NOISE_ALPHA {
+            *p = image::Rgba([0, 0, 0, 0]);
         }
     }
     Ok(canvas)
