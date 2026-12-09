@@ -7,6 +7,8 @@
 
 Convierte PDFs exportados de NotebookLM en presentaciones PPTX con **fondos limpios, formas/tablas nativas editables y capas de texto enriquecido**.
 
+> 🆕 **Llega en v0.3.0: modo de capas Nano Banana 3** — Nano Banana 3 de Google divide cada página en capas, y cada objeto de la diapositiva se convierte en un elemento de PowerPoint editable por separado: mueve, borra o reemplaza cualquier personaje, icono, tarjeta o cuadro de texto. Opcional, con tu propia clave API de Gemini. [Ver qué hace ↓](#nb3)
+
 > ✨ **Actualización (2026-12-07)**: **NBLM2PPTX v0.2.0** — texto enriquecido (colores, resaltado, negrita, CJK vertical), tarjetas y tablas nativas de PowerPoint, extracción de objetos con ajuste de borde de 1px + SVG vectorial, y nueva **versión nativa para Windows x64**.
 
 [English](README.md) | [繁體中文](README-zh-TW.md) | [简体中文](README-zh-CN.md) | [日本語](README-ja.md) | [Français](README-fr.md)
@@ -21,10 +23,30 @@ Convierte PDFs exportados de NotebookLM en presentaciones PPTX con **fondos limp
 - **OCR local**: Apple Vision en macOS y `Windows.Media.Ocr` en Windows
 - **Texto enriquecido, tarjetas y tablas nativas**: conserva colores, resaltados, negrita, viñetas y texto vertical, y convierte tarjetas con borde y tablas en formas/tablas nativas de PowerPoint
 - **Extracción de objetos de precisión**: propuestas de primer plano + MobileSAM + ajuste de 1px, con incrustación dual SVG + PNG para iconos planos
-- **Modo de capas en la nube opcional (BYOK, en la edición Mac App Store y en la independiente)**: 100% sin conexión por defecto. Marca «用 Nano Banana 3 拆解圖層» en Ajustes avanzados para que Google Gemini (Nano Banana 3) divida cada página en capas editables por separado (solo en la versión con objetos). Requiere tu propia clave API de Gemini con facturación activada; antes de activarlo, la app muestra un aviso sobre el envío de datos y pide tu consentimiento. El refinamiento semántico y el relleno generativo de fondos anteriores ahora solo están disponibles en la línea de comandos
+- **🆕 Modo de capas Nano Banana 3 (opcional, BYOK, llega en v0.3.0)**: cada objeto de la diapositiva se convierte en un elemento editable por separado; consulta [Modo de capas Nano Banana 3](#nb3) más abajo. Todo lo demás sigue siendo 100% sin conexión; el refinamiento semántico y el relleno generativo del fondo anteriores quedan solo en la línea de comandos
 - **Requisitos**: macOS 12+ (Apple Silicon) o Windows 10 (1803+) / Windows 11 (64 bits); los modelos locales (~253 MB) se descargan en el primer inicio
 
 Compilación y uso por CLI: [`macos-app/README.md`](macos-app/README.md). Licencias de terceros: [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md).
+
+<a id="nb3"></a>
+### 🆕 Modo de capas Nano Banana 3 (llega en v0.3.0)
+
+El proceso local separa bien el texto, pero en ilustraciones, viñetas de cómic y gráficos circulares los objetos suelen quedarse pegados al fondo. El **modo de capas Nano Banana 3**, opcional, envía cada página al modelo Nano Banana 3 de Google (`gemini-nano-banana-3`, tarea `SVG_LAYERING`), que la divide en fondo, capas de objetos, texto y formas vectoriales. NBLM2PPTX reconstruye esas capas como **elementos nativos de PowerPoint, de modo que cada objeto de la diapositiva se puede mover, borrar o reemplazar por separado**.
+
+- **Cada objeto es un elemento propio**: el fondo pasa a ser la imagen base; cada ilustración, personaje o icono, una imagen con transparencia independiente; tarjetas, bocadillos y flechas, formas nativas de PowerPoint con sus degradados, contornos y sombras; el texto, cuadros de texto editables. Se conserva el orden de las capas y cada elemento tiene nombre en el Panel de selección de PowerPoint (`NB3_…`), para encontrarlo, ocultarlo o sustituirlo fácilmente.
+- **Texto preciso, píxeles de calidad original**: el contenido, el color y la fuente del texto vienen de las capas del modelo; la posición y el tamaño de cada cuadro de texto se corrigen en el propio equipo con Apple Vision. Los píxeles de los objetos se toman de la página original en alta resolución siempre que coinciden; los píxeles generados por el modelo solo rellenan las zonas donde se quitó texto o algo quedaba oculto, así que mover una forma no deja rastro.
+- **Nunca peor que el proceso local**: cada página pasa controles de calidad (un fondo a toda página, al menos el 80% del texto recuperado, ningún texto incrustado en la imagen de un objeto). Una página que no los supera, agota el tiempo de espera o usa SVG no compatible pasa automáticamente al proceso local, sin afectar a las demás; el informe indica qué páginas volvieron al proceso local y por qué.
+- **Dos niveles de detalle**: **Estándar** (unos US$0,35–0,62 por página) y **Fino** (unos US$0,60–1,00 por página; divide con más detalle).
+- **Tú controlas el coste**: antes de convertir, la app muestra cuántas páginas se enviarán, con el coste y el tiempo estimados, y espera tu confirmación. Durante el proceso ves el estado de cada página. «取消» (Cancelar) detiene al instante las solicitudes en curso y muestra lo ya gastado. El informe final muestra el coste real (de las llamadas que recibieron respuesta). Las respuestas se guardan en caché en tu equipo, así que volver a convertir el mismo PDF no vuelve a cobrar las páginas ya hechas.
+- **Privacidad desde el diseño**: desactivado por defecto. Al activarlo, la app explica qué se envía y pide tu consentimiento. Las imágenes de las páginas van directamente de tu equipo a la API de Google Gemini con tu propia clave; no hay servidor del desarrollador. La clave se guarda en el Llavero de macOS y «刪除金鑰» (Eliminar clave) la borra. Los elementos en caché con más de 7 días se eliminan la próxima vez que abres la app, o al momento con «清除雲端快取» (Borrar caché en la nube). Detalles: [PRIVACY.md](PRIVACY.md).
+- **En la app y en la línea de comandos**: en la app, elige «物件版» (versión con objetos) y marca «用 Nano Banana 3 拆解圖層» en Ajustes avanzados. En la línea de comandos: `n2p convert deck.pdf --extract-objects --cloud-layers standard` (o `fine`). La edición de Mac App Store también lo incluye.
+
+Antes de usarlo:
+
+- Necesitas tu propia clave API de Gemini (Google AI Studio) con facturación activada; los cargos van a tu cuenta de Google. Los reintentos tras agotarse el tiempo de espera pueden generar cargos adicionales.
+- Velocidad: las páginas se envían de 3 en 3 y cada grupo de 3 tarda unos 1,5–5,5 minutos.
+- El modo Estándar divide las viñetas de cómic de forma más tosca: un personaje dentro de una viñeta puede quedarse en la imagen de la viñeta.
+- Probado en macOS (Apple Silicon). Hasta que salga v0.3.0, puedes probarlo compilando desde el código fuente (consulta [`macos-app/README.md`](macos-app/README.md)).
 
 ### Antes y después (versión estándar)
 
