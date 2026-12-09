@@ -4,4 +4,6 @@
 #![allow(dead_code)]
 
 pub(crate) mod composite;
+pub(crate) mod quality;
 pub(crate) mod raster;
+pub(crate) mod text;
