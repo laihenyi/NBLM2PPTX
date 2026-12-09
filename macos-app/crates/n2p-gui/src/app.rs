@@ -556,7 +556,7 @@ impl App {
                                     ui.label("模型");
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.settings.gemini_model)
-                                            .hint_text("gemini-2.5-flash")
+                                            .hint_text(n2p_cloud::DEFAULT_TEXT_MODEL)
                                             .desired_width(180.0),
                                     );
                                 });

@@ -21,6 +21,8 @@ const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/
 const MAX_RETRIES: usize = 3;
 const CONNECT_TIMEOUT_SECS: &str = "20";
 const MAX_TIME_SECS: &str = "180";
+/// curl 逾時的結束碼（`CURLE_OPERATION_TIMEDOUT`）。
+const CURL_TIMEOUT_EXIT: i32 = 28;
 
 fn curl_command() -> Command {
     #[cfg(target_os = "macos")]
@@ -144,7 +146,7 @@ fn escape_curl_quoted(input: &str) -> String {
     out
 }
 
-fn redact_secret(text: &str, api_key: &str) -> String {
+pub(crate) fn redact_secret(text: &str, api_key: &str) -> String {
     if api_key.is_empty() {
         text.to_owned()
     } else {
@@ -177,6 +179,64 @@ pub(crate) fn post_gemini_json(model: &str, api_key: &str, body: &Value) -> Resu
             api_key,
         )
     })
+}
+
+/// 送出一次請求（不重試），逾時依 `policy`。重試策略由呼叫端決定。
+pub(crate) fn post_once(
+    model: &str,
+    api_key: &str,
+    body: &Value,
+    policy: &crate::layers::RequestPolicy,
+) -> std::result::Result<Vec<u8>, crate::layers::TransportError> {
+    use crate::layers::TransportError;
+    let io = |error: Error| TransportError::Io(redact_secret(&error.to_string(), api_key));
+    let model = validate_model_name(model).map_err(io)?;
+    let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
+    let cfg_text = format_curl_config(api_key).map_err(io)?;
+    let body_bytes = serde_json::to_vec(body).map_err(|e| io(Error::Json(e)))?;
+    let cfg_file = PrivateTempFile::create_with_bytes("cfg", cfg_text.as_bytes()).map_err(io)?;
+    let req_file = PrivateTempFile::create_with_bytes("req", &body_bytes).map_err(io)?;
+    let resp_file = PrivateTempFile::create_with_bytes("resp", &[]).map_err(io)?;
+
+    let output = curl_command()
+        .args(["--silent", "--show-error", "--connect-timeout"])
+        .arg(policy.connect_timeout_secs.to_string())
+        .arg("--max-time")
+        .arg(policy.max_time_secs.to_string())
+        .arg("--config")
+        .arg(cfg_file.path())
+        .args(["-X", "POST", "--data-binary"])
+        .arg(format!("@{}", req_file.path().display()))
+        .arg("-o")
+        .arg(resp_file.path())
+        .args(["-w", "%{http_code}"])
+        .arg(&url)
+        .output()
+        .map_err(|e| TransportError::Io(redact_secret(&format!("無法執行 curl：{e}"), api_key)))?;
+
+    let http_status: u16 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    if !output.status.success() && http_status == 0 {
+        // curl 結束碼 28：超過 --max-time 或 --connect-timeout
+        if output.status.code() == Some(CURL_TIMEOUT_EXIT) {
+            return Err(TransportError::Timeout);
+        }
+        let stderr = redact_secret(String::from_utf8_lossy(&output.stderr).trim(), api_key);
+        return Err(TransportError::Io(format!(
+            "curl 結束碼 {:?}：{stderr}",
+            output.status.code()
+        )));
+    }
+    let resp_bytes = fs::read(resp_file.path()).map_err(|e| io(Error::Io(e)))?;
+    if !(200..300).contains(&http_status) {
+        return Err(TransportError::Status(
+            http_status,
+            extract_error_message(&resp_bytes, api_key),
+        ));
+    }
+    Ok(resp_bytes)
 }
 
 fn execute_once(

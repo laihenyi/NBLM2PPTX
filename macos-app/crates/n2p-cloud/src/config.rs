@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 /// 預設語意校對模型。
-pub const DEFAULT_TEXT_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_TEXT_MODEL: &str = "gemini-3.5-flash-lite";
 /// 預設生成式去字修補模型。
 pub const DEFAULT_IMAGE_MODEL: &str = "gemini-2.5-flash-image";
 
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn defaults_match_spec() {
         let cfg = CloudConfig::default();
-        assert_eq!(cfg.text_model, "gemini-2.5-flash");
+        assert_eq!(cfg.text_model, "gemini-3.5-flash-lite");
         assert_eq!(cfg.image_model, "gemini-2.5-flash-image");
         assert!(!cfg.use_generative_inpaint);
         assert!(cfg.api_key.is_empty());
@@ -251,7 +251,7 @@ mod tests {
             formatted.contains("***"),
             "Debug output should contain redaction marker: {formatted}"
         );
-        assert!(formatted.contains("gemini-2.5-flash"));
+        assert!(formatted.contains("gemini-3.5-flash-lite"));
         assert!(formatted.contains("gemini-2.5-flash-image"));
     }
 

@@ -6,6 +6,7 @@
 //! - [`b64`]：純 Rust Base64 編解碼（零額外依賴）
 //! - [`refine`]：神經符號語意校對（Gemini 語意分群／錯字修正 + Apple Vision 像素級座標錨定）
 //! - [`inpaint`]：遮罩合成式生成修補（僅在擦除遮罩內羽化融合，未遮罩像素逐位元保留原圖）
+//! - [`layers`]：NB3 `SVG_LAYERING` 用戶端（快取、單次重試、計費）
 //!
 //! 所有 HTTP 請求皆透過系統 `/usr/bin/curl` 與 `0o600` 暫存設定檔傳遞 `x-goog-api-key`
 //! 標頭（絕不出現在命令列參數或 URL 中），且零 C 依賴。
@@ -14,6 +15,7 @@ pub use n2p_core::b64;
 pub mod config;
 mod http;
 pub mod inpaint;
+pub mod layers;
 pub mod refine;
 
 pub use config::{
@@ -21,6 +23,11 @@ pub use config::{
     load_saved_key, save_key,
 };
 pub use inpaint::inpaint_masked_regions_with_gemini;
+pub use layers::{
+    Cache, CurlTransport, LayersConfig, LayersError, LayersMode, LayersResult, NB3_MODEL,
+    NB3_POLICY, RequestPolicy, Transport, TransportError, Usage, default_cache_dir, fetch_layers,
+    inventory_elements,
+};
 pub use n2p_image::composite::{DEFAULT_FEATHER_PX, composite_feathered};
 pub use refine::{
     CloudAlign, CloudBlock, CloudDirection, CloudHighlight, CloudPageRefinement, CloudTable,
