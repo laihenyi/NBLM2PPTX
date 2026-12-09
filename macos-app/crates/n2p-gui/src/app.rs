@@ -23,8 +23,13 @@ const OK: Color32 = Color32::from_rgb(0x2E, 0x8B, 0x57);
 /// 佇列中一個工作的狀態。
 enum Status {
     Waiting,
-    Running { fraction: f32, stage: String },
-    Done { text_boxes: usize, pictures: usize },
+    Running(model::JobProgress),
+    Done {
+        text_boxes: usize,
+        pictures: usize,
+        /// NB3 報告（`model::nb3_report_lines`）；沒用 NB3 時是空的。
+        nb3_report: Vec<String>,
+    },
     Skipped(Plan),
     Failed(String),
     Cancelled,
@@ -33,6 +38,8 @@ enum Status {
 struct Row {
     job: Job,
     status: Status,
+    /// 這份工作會送頁面到 NB3。
+    nb3: bool,
 }
 
 pub struct App {
@@ -55,6 +62,9 @@ pub struct App {
     /// 雲端模式的同意畫面是否開著。
     #[cfg(feature = "cloud")]
     consent_dialog: bool,
+    /// 轉換前的費用確認畫面文字；`Some` 時顯示。
+    #[cfg(feature = "cloud")]
+    confirm: Option<String>,
 }
 
 /// 同意畫面的條目（規格 §6.2；改內容時要換 `n2p_cloud::CONSENT_MARKER` 的版本）。
@@ -93,6 +103,8 @@ impl App {
             debug,
             #[cfg(feature = "cloud")]
             consent_dialog: false,
+            #[cfg(feature = "cloud")]
+            confirm: None,
         };
         app.refresh_models();
         // 雲端模式：有同意紀錄才勾選；金鑰從鑰匙圈讀（macOS 順便搬移舊的 cloud.json）
@@ -103,6 +115,13 @@ impl App {
             app.settings.nb3_enabled = app.settings.consent.is_some();
             if let Some(key) = n2p_cloud::load_saved_key() {
                 app.settings.gemini_api_key = key;
+            }
+            // 刪掉超過保留期限的雲端快取；失敗不影響使用
+            if let Some(dir) = n2p_cloud::default_cache_dir() {
+                std::thread::spawn(move || {
+                    let _ =
+                        n2p_cloud::Cache::new(dir).purge_older_than(n2p_pipeline::CACHE_MAX_AGE);
+                });
             }
         }
         let preset = app.debug.take_preset();
@@ -149,14 +168,73 @@ impl App {
         !self.models.is_empty() && n2p_image::models::ready(&self.models, purpose)
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
-        self.message = None;
+    /// App Store 版沒有預設輸出資料夾：先請使用者選。選了（或不需要選）回傳 `true`。
+    fn ensure_out_dir(&mut self) -> bool {
         if cfg!(feature = "appstore") && self.out_dir.is_none() {
             self.out_dir = pick_output_dir();
             if self.out_dir.is_none() {
                 self.message = Some((ERROR, "請先選擇輸出資料夾。".into()));
-                return;
+                return false;
             }
+        }
+        true
+    }
+
+    /// 按下「開始轉換」：有頁面要送 NB3 時先顯示費用確認畫面。
+    fn request_start(&mut self, ctx: &egui::Context) {
+        self.message = None;
+        if !self.ensure_out_dir() {
+            return;
+        }
+        #[cfg(feature = "cloud")]
+        if self.settings.nb3_enabled && self.mode.variants().contains(&model::Variant::Objects) {
+            match self.nb3_confirm_text() {
+                Ok(Some(text)) => {
+                    self.confirm = Some(text);
+                    return;
+                }
+                // 沒有頁面要送出（例如物件版都已存在）：直接開始
+                Ok(None) => {}
+                Err(error) => {
+                    self.message = Some((ERROR, error));
+                    return;
+                }
+            }
+        }
+        self.start(ctx);
+    }
+
+    /// 費用確認畫面的文字；沒有頁面要送出時回傳 `None`。
+    #[cfg(feature = "cloud")]
+    fn nb3_confirm_text(&self) -> Result<Option<String>, String> {
+        let jobs = model::plan_jobs(
+            &self.pdfs,
+            self.mode,
+            self.out_dir.as_deref(),
+            self.overwrite,
+        );
+        let range = match self.settings.pages.trim() {
+            "" => None,
+            text => Some(n2p_pipeline::parse_page_range(text).map_err(|e| e.to_string())?),
+        };
+        let pages = model::nb3_page_total(&jobs, range.as_deref(), &mut |pdf| {
+            n2p_pipeline::page_count(pdf)
+                .map_err(|error| format!("無法讀取 {} 的頁數：{error}", file_name(pdf)))
+        })?;
+        if pages == 0 {
+            return Ok(None);
+        }
+        let estimate = model::estimate_nb3(pages, self.settings.nb3_mode);
+        Ok(Some(format!(
+            "將送出 {pages} 頁到 Google Gemini，預估 US${:.2}–{:.2}、約 {}–{} 分鐘。",
+            estimate.usd_low, estimate.usd_high, estimate.minutes_low, estimate.minutes_high
+        )))
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        self.message = None;
+        if !self.ensure_out_dir() {
+            return;
         }
         let lama_ready = self.ready(Purpose::Erase);
         let planned = model::plan_jobs(
@@ -168,11 +246,12 @@ impl App {
         let mut queue = Vec::new();
         self.rows.clear();
         for (index, (job, plan)) in planned.into_iter().enumerate() {
-            let status = if plan == Plan::Convert {
+            let (status, nb3) = if plan == Plan::Convert {
                 match model::convert_options(job.variant, &self.settings, lama_ready) {
                     Ok(options) => {
+                        let nb3 = uses_nb3(&options);
                         queue.push((index, job.clone(), options));
-                        Status::Waiting
+                        (Status::Waiting, nb3)
                     }
                     Err(error) => {
                         self.message = Some((ERROR, error));
@@ -181,9 +260,9 @@ impl App {
                     }
                 }
             } else {
-                Status::Skipped(plan)
+                (Status::Skipped(plan), false)
             };
-            self.rows.push(Row { job, status });
+            self.rows.push(Row { job, status, nb3 });
         }
         if queue.is_empty() {
             self.message = Some((WARN, "沒有需要轉換的檔案。".into()));
@@ -204,20 +283,20 @@ impl App {
         while let Ok(event) = self.events_rx.try_recv() {
             match event {
                 Event::Started { index } => {
-                    self.rows[index].status = Status::Running {
-                        fraction: 0.0,
-                        stage: "準備中".into(),
-                    }
+                    let row = &mut self.rows[index];
+                    row.status = Status::Running(model::JobProgress::new(row.nb3));
                 }
                 Event::Progress { index, progress } => {
-                    let (fraction, stage) = model::progress_fraction(progress);
-                    self.rows[index].status = Status::Running { fraction, stage };
+                    if let Status::Running(job) = &mut self.rows[index].status {
+                        job.apply(progress);
+                    }
                 }
                 Event::Finished { index, result } => {
                     self.rows[index].status = match result {
                         Outcome::Done(report) => Status::Done {
                             text_boxes: report.text_boxes,
                             pictures: report.pictures,
+                            nb3_report: self.nb3_report(&report),
                         },
                         Outcome::Failed(error) => Status::Failed(error),
                         Outcome::Cancelled => Status::Cancelled,
@@ -255,7 +334,18 @@ impl App {
         }
     }
 
-    fn overall_progress(&self) -> Option<(f32, String)> {
+    /// 轉換中設定不能改，所以完成時的細度就是這份工作用的細度。
+    fn nb3_report(&self, report: &n2p_pipeline::ConvertReport) -> Vec<String> {
+        #[cfg(feature = "cloud")]
+        if let Some(summary) = &report.nb3 {
+            return model::nb3_report_lines(summary, self.settings.nb3_mode);
+        }
+        let _ = report;
+        Vec::new()
+    }
+
+    /// 整體進度、目前工作的說明，以及（有 NB3 時）逐頁狀態。
+    fn overall_progress(&self) -> Option<(f32, String, Vec<String>)> {
         let active: Vec<&Row> = self
             .rows
             .iter()
@@ -266,23 +356,29 @@ impl App {
         }
         let mut sum = 0.0;
         let mut label = String::new();
+        let mut pages = Vec::new();
         for (position, row) in active.iter().enumerate() {
             sum += match &row.status {
                 Status::Waiting => 0.0,
-                Status::Running { fraction, stage } => {
+                Status::Running(job) => {
                     label = format!(
-                        "第 {}/{} 份：{}（{}）— {stage}",
+                        "第 {}/{} 份：{}（{}）— {}",
                         position + 1,
                         active.len(),
                         file_name(&row.job.pdf),
-                        row.job.variant.label()
+                        row.job.variant.label(),
+                        job.stage()
                     );
-                    *fraction
+                    pages = job
+                        .board()
+                        .map(model::LayersBoard::page_lines)
+                        .unwrap_or_default();
+                    job.fraction()
                 }
                 _ => 1.0,
             };
         }
-        Some((sum / active.len() as f32, label))
+        Some((sum / active.len() as f32, label, pages))
     }
 }
 
@@ -331,6 +427,10 @@ impl eframe::App for App {
         #[cfg(feature = "cloud")]
         if self.consent_dialog {
             self.consent_modal(ctx);
+        }
+        #[cfg(feature = "cloud")]
+        if self.confirm.is_some() {
+            self.confirm_modal(ctx);
         }
 
         self.debug.tick(ctx, self.running);
@@ -607,7 +707,48 @@ impl App {
                     .weak()
                     .size(12.0),
             );
+            // 轉換中整個區塊停用：清除會刪掉進行中的暫存
+            if ui.button("清除雲端快取").clicked() {
+                let purged = n2p_cloud::default_cache_dir()
+                    .ok_or_else(|| "找不到雲端快取資料夾。".to_owned())
+                    .and_then(|dir| {
+                        n2p_cloud::Cache::new(dir)
+                            .purge_older_than(std::time::Duration::ZERO)
+                            .map_err(|e| e.to_string())
+                    });
+                self.message = Some(match purged {
+                    Ok(count) => (OK, format!("已清除 {count} 個雲端快取項目。")),
+                    Err(error) => (ERROR, format!("清除雲端快取失敗：{error}")),
+                });
+            }
         });
+    }
+
+    /// 轉換前的費用確認：再按一次「開始轉換」才送出。
+    #[cfg(feature = "cloud")]
+    fn confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.confirm.clone() else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("nb3-confirm")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.label(RichText::new(text).strong());
+            ui.label("已快取的頁面不另計費；逾時重試可能產生額外費用。");
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let start = ui.button(RichText::new("開始轉換").strong()).clicked();
+                let back = ui.button("返回").clicked();
+                (start, back)
+            })
+            .inner
+        });
+        let (start, back) = modal.inner;
+        if start {
+            self.confirm = None;
+            self.start(ctx);
+        } else if back || modal.should_close() {
+            self.confirm = None;
+        }
     }
 
     /// 雲端模式的同意畫面：按「同意並啟用」才寫入同意紀錄並勾選。
@@ -726,7 +867,7 @@ impl App {
             return;
         }
         section(ui, "處理結果", |ui| {
-            for row in &self.rows {
+            for (index, row) in self.rows.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let name =
                         format!("{}（{}）", file_name(&row.job.pdf), row.job.variant.label());
@@ -735,17 +876,22 @@ impl App {
                             ui.label(RichText::new("等待").weak());
                             ui.label(name);
                         }
-                        Status::Running { fraction, stage } => {
+                        Status::Running(job) => {
                             ui.spinner();
                             ui.label(name);
                             ui.label(
-                                RichText::new(format!("{stage}（{:.0}%）", fraction * 100.0))
-                                    .weak(),
+                                RichText::new(format!(
+                                    "{}（{:.0}%）",
+                                    job.stage(),
+                                    job.fraction() * 100.0
+                                ))
+                                .weak(),
                             );
                         }
                         Status::Done {
                             text_boxes,
                             pictures,
+                            ..
                         } => {
                             ui.label(RichText::new("完成").color(OK));
                             ui.label(name);
@@ -783,15 +929,41 @@ impl App {
                         }
                     }
                 });
+                if let Status::Done { nb3_report, .. } = &row.status
+                    && !nb3_report.is_empty()
+                {
+                    ui.indent(("nb3-report", index), |ui| {
+                        egui::CollapsingHeader::new("雲端拆圖層報告")
+                            .id_salt(("nb3-report", index))
+                            .show(ui, |ui| {
+                                for line in nb3_report {
+                                    ui.label(RichText::new(line).size(12.0));
+                                }
+                            });
+                    });
+                }
             }
         });
     }
 
     fn actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.running {
-            if let Some((fraction, label)) = self.overall_progress() {
-                ui.add(egui::ProgressBar::new(fraction).show_percentage());
+            if let Some((fraction, label, pages)) = self.overall_progress() {
+                let bar = ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                if !pages.is_empty() {
+                    bar.on_hover_ui(|ui| {
+                        for line in &pages {
+                            ui.label(line);
+                        }
+                    });
+                }
                 ui.label(label);
+            }
+            if self.rows.iter().any(|row| row.nb3) {
+                ui.label(
+                    RichText::new("轉換中請勿闔上螢幕：闔上會讓電腦睡眠，中斷雲端處理。")
+                        .color(WARN),
+                );
             }
         } else if let Some((color, text)) = &self.message {
             ui.label(RichText::new(text).color(*color));
@@ -799,11 +971,7 @@ impl App {
         ui.horizontal(|ui| {
             if self.running {
                 let cancelling = self.cancel.load(Ordering::Relaxed);
-                let text = if cancelling {
-                    "取消中…（目前這頁做完後停止）"
-                } else {
-                    "取消"
-                };
+                let text = if cancelling { "取消中…" } else { "取消" };
                 if ui
                     .add_enabled(!cancelling, egui::Button::new(text))
                     .clicked()
@@ -827,7 +995,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.start(ctx);
+                    self.request_start(ctx);
                 }
                 if let Some(reason) = blocker {
                     ui.label(RichText::new(reason).color(WARN));
@@ -838,6 +1006,17 @@ impl App {
             );
         });
     }
+}
+
+/// 這份工作會不會送頁面到 NB3。
+#[cfg(feature = "cloud")]
+fn uses_nb3(options: &n2p_pipeline::ConvertOptions) -> bool {
+    options.cloud_layers.is_some()
+}
+
+#[cfg(not(feature = "cloud"))]
+fn uses_nb3(_: &n2p_pipeline::ConvertOptions) -> bool {
+    false
 }
 
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {

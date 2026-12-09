@@ -192,7 +192,12 @@ const WIDENED_REASON: &str = "widescreen: 頁面補白成 16:9 後，場景座�
 
 /// 雲端快取保留天數（設計文件 §6.2）。
 #[cfg(feature = "cloud")]
-const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+pub const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// PDF 的總頁數（轉換前預估費用用；不點陣化）。
+pub fn page_count(pdf: &Path) -> Result<usize> {
+    Ok(n2p_pdf::PdfDoc::open(pdf)?.page_count())
+}
 
 /// 把 PDF 轉成 PPTX。
 pub fn convert(
@@ -1048,6 +1053,12 @@ mod tests {
         };
         let error = convert(&example_pdf(), &temp_out("x.pptx"), &options).unwrap_err();
         assert!(error.to_string().contains("DPI"));
+    }
+
+    #[test]
+    fn page_count_reads_the_pdf_without_converting() {
+        assert_eq!(page_count(&example_pdf()).unwrap(), 2);
+        assert!(page_count(Path::new("/不存在/x.pdf")).is_err());
     }
 
     #[test]
