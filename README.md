@@ -37,6 +37,22 @@ Build instructions, CLI usage and design notes: [`macos-app/README.md`](macos-ap
 
 The local pipeline separates text cleanly, but in illustrations, comic panels and ring charts the objects often stay stuck to the background. The optional **Nano Banana 3 layers mode** sends each page to Google's Nano Banana 3 model (`gemini-nano-banana-3`, `SVG_LAYERING` task), which splits it into a background, object layers, text and vector shapes. NBLM2PPTX then rebuilds those layers as **native PowerPoint elements, so every object on the slide can be moved, deleted or replaced on its own**.
 
+**Example** (a public sample slide; the PPTX is rendered with LibreOffice):
+
+| Original (NotebookLM PDF) | NB3 output, unedited | After dragging objects around |
+|:---:|:---:|:---:|
+| <img src="assets/demo-v1.1-original.jpg" width="280"> | <img src="assets/nb3-kitchen-output.jpg" width="280"> | <img src="assets/nb3-kitchen-moved.jpg" width="280"> |
+
+The illustration became a kitchen background (the area behind the girl is filled in) plus six separate transparent pictures; the title, body text and red card became editable text boxes and native shapes (the stop icon is three vector shapes):
+
+<img src="assets/nb3-kitchen-pieces.jpg" width="800">
+
+Converted with the local object version, the same slide keeps the whole illustration as one picture:
+
+<img src="assets/local-kitchen-pieces.jpg" width="640">
+
+In the third column only element positions changed: the girl, salad bowl and oil moved left, the butter to the middle and the avocado basket to the right. Nothing was retouched.
+
 - **Every object is its own element**: the background becomes the base picture; each illustration, character or icon becomes a separate transparent picture; cards, speech bubbles and arrows become native PowerPoint shapes with their gradients, outlines and shadows; text becomes editable text boxes. Layer order is kept, and every element is named in PowerPoint's Selection Pane (`NB3_…`), so it is easy to find, hide or swap.
 - **Accurate text, original-quality pixels**: text content, color and font come from the model's layers; the position and size of each text box are corrected on-device with Apple Vision. Object pixels are taken from the original high-resolution page wherever they line up; model-generated pixels only fill the areas where text was removed or something was hidden, so moving a shape leaves no ghost behind.
 - **Never worse than local**: every page goes through quality checks (a full-page background, at least 80% of the text recovered, no text baked into an object picture). A page that fails, times out or uses unsupported SVG automatically falls back to the local pipeline; the other pages are not affected, and the report tells you which pages fell back and why.
@@ -50,6 +66,7 @@ Before you use it:
 - You need your own Gemini API key (Google AI Studio) with billing enabled; charges go to your Google account. Retries after a timeout may be billed again.
 - Speed: pages are sent 3 at a time, and each group of 3 takes about 1.5–5.5 minutes.
 - Standard mode splits comic panels coarsely: a character inside a panel may stay part of the panel picture.
+- **Not every page goes through NB3 yet**: in a test on three public sample slides, only the kitchen slide above did. On the comic slide (Alpha-6), Nano Banana 3 did separate the characters but drew the background as a flat color; on a network-diagram slide it rebuilt the whole page as vectors. Both cases currently fall back to the local pipeline automatically, and the calls are still billed (about US$0.54 and US$0.12 for those two pages).
 - Tested on macOS (Apple Silicon). Until v0.3.0 is released, you can try it by building from source (see [`macos-app/README.md`](macos-app/README.md)).
 
 ### Before / After (standard version)

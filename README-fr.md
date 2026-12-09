@@ -33,6 +33,22 @@ Compilation et CLI : [`macos-app/README.md`](macos-app/README.md). Licences tier
 
 Le traitement local sépare proprement le texte, mais dans les illustrations, les cases de bande dessinée ou les graphiques en anneau, les objets restent souvent collés à l’arrière-plan. Le **mode calques Nano Banana 3**, optionnel, envoie chaque page au modèle Nano Banana 3 de Google (`gemini-nano-banana-3`, tâche `SVG_LAYERING`), qui la découpe en arrière-plan, calques d’objets, texte et formes vectorielles. NBLM2PPTX reconstruit ensuite ces calques en **éléments PowerPoint natifs : chaque objet de la diapositive peut être déplacé, supprimé ou remplacé séparément**.
 
+**Exemple** (diapositive d’exemple publique ; PPTX rendu avec LibreOffice) :
+
+| Original (PDF NotebookLM) | Sortie NB3, non modifiée | Après déplacement d’objets |
+|:---:|:---:|:---:|
+| <img src="assets/demo-v1.1-original.jpg" width="280"> | <img src="assets/nb3-kitchen-output.jpg" width="280"> | <img src="assets/nb3-kitchen-moved.jpg" width="280"> |
+
+L’illustration est devenue un arrière-plan de cuisine (la zone derrière la jeune fille est reconstituée) et six images détourées distinctes ; le titre, le texte et la carte rouge sont devenus des zones de texte modifiables et des formes natives (l’icône stop est faite de trois formes vectorielles) :
+
+<img src="assets/nb3-kitchen-pieces.jpg" width="800">
+
+Avec la version avec objets locale, la même diapositive garde toute l’illustration en une seule image :
+
+<img src="assets/local-kitchen-pieces.jpg" width="640">
+
+Dans la troisième colonne, seules les positions des éléments ont changé : la jeune fille, le saladier et l’huile vers la gauche, le beurre au centre, le panier d’avocats à droite. Aucune retouche.
+
 - **Chaque objet est un élément à part** : l’arrière-plan devient l’image de fond ; chaque illustration, personnage ou icône devient une image détourée distincte ; cartes, bulles et flèches deviennent des formes PowerPoint natives avec leurs dégradés, contours et ombres ; le texte devient des zones de texte modifiables. L’ordre des calques est conservé et chaque élément est nommé dans le volet Sélection de PowerPoint (`NB3_…`), pour le retrouver, le masquer ou le remplacer facilement.
 - **Texte exact, pixels de qualité d’origine** : le contenu, la couleur et la police du texte proviennent des calques du modèle ; la position et la taille de chaque zone de texte sont corrigées sur l’appareil avec Apple Vision. Les pixels des objets sont repris de la page d’origine en haute résolution partout où ils coïncident ; les pixels générés par le modèle ne servent qu’à combler les zones où le texte a été retiré ou qui étaient masquées : déplacer une forme ne laisse donc pas de trace.
 - **Jamais moins bien que le traitement local** : chaque page passe des contrôles de qualité (un arrière-plan pleine page, au moins 80 % du texte retrouvé, aucun texte incrusté dans l’image d’un objet). Une page qui échoue, dépasse le délai ou utilise du SVG non pris en charge repasse automatiquement par le traitement local, sans effet sur les autres ; le rapport indique quelles pages ont basculé et pourquoi.
@@ -46,6 +62,7 @@ Le traitement local sépare proprement le texte, mais dans les illustrations, le
 - Il vous faut votre propre clé API Gemini (Google AI Studio) avec facturation activée ; les frais sont imputés à votre compte Google. Les nouvelles tentatives après un délai dépassé peuvent être facturées en plus.
 - Vitesse : les pages sont envoyées par 3, et chaque groupe de 3 prend environ 1,5–5,5 minutes.
 - Le mode Standard découpe grossièrement les cases de bande dessinée : un personnage dans une case peut rester dans l’image de la case.
+- **Toutes les pages ne passent pas encore par NB3** : sur un test de trois diapositives d’exemple publiques, seule celle de la cuisine y est parvenue. Sur la diapositive de bande dessinée (Alpha-6), Nano Banana 3 a bien séparé les personnages mais a dessiné l’arrière-plan en aplat de couleur ; sur une diapositive de diagramme en réseau, il a redessiné toute la page en vecteurs. Dans les deux cas, la page repasse automatiquement par le traitement local, mais les appels sont tout de même facturés (environ 0,54 $ US et 0,12 $ US pour ces deux pages).
 - Testé sur macOS (Apple Silicon). En attendant la sortie de la v0.3.0, vous pouvez l’essayer en compilant depuis les sources (voir [`macos-app/README.md`](macos-app/README.md)).
 
 ### Avant / après (version standard)

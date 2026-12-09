@@ -33,6 +33,22 @@ Compilación y uso por CLI: [`macos-app/README.md`](macos-app/README.md). Licenc
 
 El proceso local separa bien el texto, pero en ilustraciones, viñetas de cómic y gráficos circulares los objetos suelen quedarse pegados al fondo. El **modo de capas Nano Banana 3**, opcional, envía cada página al modelo Nano Banana 3 de Google (`gemini-nano-banana-3`, tarea `SVG_LAYERING`), que la divide en fondo, capas de objetos, texto y formas vectoriales. NBLM2PPTX reconstruye esas capas como **elementos nativos de PowerPoint, de modo que cada objeto de la diapositiva se puede mover, borrar o reemplazar por separado**.
 
+**Ejemplo** (diapositiva de muestra pública; el PPTX se renderizó con LibreOffice):
+
+| Original (PDF de NotebookLM) | Salida de NB3, sin editar | Tras arrastrar objetos |
+|:---:|:---:|:---:|
+| <img src="assets/demo-v1.1-original.jpg" width="280"> | <img src="assets/nb3-kitchen-output.jpg" width="280"> | <img src="assets/nb3-kitchen-moved.jpg" width="280"> |
+
+La ilustración se convirtió en un fondo de cocina (la zona detrás de la chica está rellenada) más seis imágenes independientes con transparencia; el título, el texto y la tarjeta roja pasaron a ser cuadros de texto editables y formas nativas (el icono de stop son tres formas vectoriales):
+
+<img src="assets/nb3-kitchen-pieces.jpg" width="800">
+
+Con la versión con objetos local, la misma diapositiva conserva toda la ilustración como una sola imagen:
+
+<img src="assets/local-kitchen-pieces.jpg" width="640">
+
+En la tercera columna solo cambió la posición de los elementos: la chica, la ensaladera y el aceite se movieron a la izquierda, la mantequilla al centro y la cesta de aguacates a la derecha. No se retocó nada.
+
 - **Cada objeto es un elemento propio**: el fondo pasa a ser la imagen base; cada ilustración, personaje o icono, una imagen con transparencia independiente; tarjetas, bocadillos y flechas, formas nativas de PowerPoint con sus degradados, contornos y sombras; el texto, cuadros de texto editables. Se conserva el orden de las capas y cada elemento tiene nombre en el Panel de selección de PowerPoint (`NB3_…`), para encontrarlo, ocultarlo o sustituirlo fácilmente.
 - **Texto preciso, píxeles de calidad original**: el contenido, el color y la fuente del texto vienen de las capas del modelo; la posición y el tamaño de cada cuadro de texto se corrigen en el propio equipo con Apple Vision. Los píxeles de los objetos se toman de la página original en alta resolución siempre que coinciden; los píxeles generados por el modelo solo rellenan las zonas donde se quitó texto o algo quedaba oculto, así que mover una forma no deja rastro.
 - **Nunca peor que el proceso local**: cada página pasa controles de calidad (un fondo a toda página, al menos el 80% del texto recuperado, ningún texto incrustado en la imagen de un objeto). Una página que no los supera, agota el tiempo de espera o usa SVG no compatible pasa automáticamente al proceso local, sin afectar a las demás; el informe indica qué páginas volvieron al proceso local y por qué.
@@ -46,6 +62,7 @@ Antes de usarlo:
 - Necesitas tu propia clave API de Gemini (Google AI Studio) con facturación activada; los cargos van a tu cuenta de Google. Los reintentos tras agotarse el tiempo de espera pueden generar cargos adicionales.
 - Velocidad: las páginas se envían de 3 en 3 y cada grupo de 3 tarda unos 1,5–5,5 minutos.
 - El modo Estándar divide las viñetas de cómic de forma más tosca: un personaje dentro de una viñeta puede quedarse en la imagen de la viñeta.
+- **Aún no todas las páginas pasan por NB3**: en una prueba con tres diapositivas de muestra públicas, solo lo hizo la de la cocina. En la diapositiva de cómic (Alpha-6), Nano Banana 3 sí separó los personajes, pero dibujó el fondo como un color plano; en una diapositiva con un diagrama de red reconstruyó toda la página como vectores. En ambos casos la página vuelve automáticamente al proceso local, pero las llamadas se cobran igualmente (unos US$0,54 y US$0,12 en esas dos páginas).
 - Probado en macOS (Apple Silicon). Hasta que salga v0.3.0, puedes probarlo compilando desde el código fuente (consulta [`macos-app/README.md`](macos-app/README.md)).
 
 ### Antes y después (versión estándar)
