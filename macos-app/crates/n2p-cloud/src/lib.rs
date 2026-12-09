@@ -20,7 +20,8 @@ pub use config::{
     CloudConfig, DEFAULT_IMAGE_MODEL, DEFAULT_TEXT_MODEL, clear_saved_key, config_path,
     load_saved_key, save_key,
 };
-pub use inpaint::{DEFAULT_FEATHER_PX, composite_feathered, inpaint_masked_regions_with_gemini};
+pub use inpaint::inpaint_masked_regions_with_gemini;
+pub use n2p_image::composite::{DEFAULT_FEATHER_PX, composite_feathered};
 pub use refine::{
     CloudAlign, CloudBlock, CloudDirection, CloudHighlight, CloudPageRefinement, CloudTable,
     parse_and_anchor_refinement, parse_hex_color, refine_page_with_gemini,

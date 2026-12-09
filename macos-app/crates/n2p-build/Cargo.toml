@@ -12,4 +12,6 @@ n2p-core = { path = "../n2p-core" }
 n2p-image = { path = "../n2p-image" }
 n2p-layout = { path = "../n2p-layout" }
 n2p-ooxml = { path = "../n2p-ooxml" }
+n2p-svgscene = { path = "../n2p-svgscene" }
+strsim.workspace = true
 image.workspace = true

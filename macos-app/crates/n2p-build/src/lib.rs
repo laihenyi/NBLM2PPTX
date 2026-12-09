@@ -24,6 +24,7 @@
 mod elements;
 pub mod fonts;
 pub mod fontsize;
+mod nb3;
 
 use n2p_core::{BBox, RgbImage};
 use n2p_image::{ContainerBg, ContainerKind, Mask, edge_diversity};

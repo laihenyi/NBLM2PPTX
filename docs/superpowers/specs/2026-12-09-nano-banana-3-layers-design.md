@@ -176,8 +176,7 @@ Item =
 | :--- | :--- | :--- |
 | 背景圖層（第一個滿版 Raster） | 置底圖片 | — |
 | Raster（有 alpha） | 裁到 alpha 外框（外加 4 px）的去背 PNG 圖片 | — |
-| Raster + 矩形 `clipPath` | 圖片，`a:srcRect` 裁到 clip 外框 | `srcRect` 數值 |
-| Raster + 圓角或路徑 `clipPath` | 圖片，`spPr` 用 `roundRect` 或 `custGeom` 當遮罩 | 圖片幾何 |
+| Raster + `clipPath`（矩形、圓角或路徑） | 裁切燒進 alpha（clip 外 alpha = 0），再裁到 alpha 外框輸出去背 PNG（計畫一 Task 6 決定：畫面相同、少 `srcRect` 與圖片幾何兩項相容風險、物件仍可單獨移動刪除） | — |
 | `rect`（含 `rx`） | `rect`／`roundRect`，調整值由 `rx` 換算 | — |
 | `path` | `custGeom` | `custGeom`（moveTo/lnTo/cubicBezTo/close） |
 | `line` | 直線形狀（`line` preset 或 `custGeom`） | — |

@@ -20,6 +20,7 @@
 //! 後者以調和插值近似 `inpaint_biharmonic`。視覺接近但不保證逐位元相同，
 //! 可用 [`InpaintMethod::is_bit_exact_with_python`] 查詢。
 
+pub mod composite;
 pub mod containers;
 pub mod diversity;
 pub mod gpu;
