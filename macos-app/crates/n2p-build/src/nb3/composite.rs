@@ -59,8 +59,16 @@ impl<'a> LayerCompositor<'a> {
         (y as usize) * (self.original.width as usize) + (x as usize)
     }
 
-    /// `layer` 是放在頁面 `(x0, y0)` 的一塊（可以是整頁）。
-    fn composite(&self, layer: &RgbaImage, x0: u32, y0: u32, is_background: bool) -> RgbaImage {
+    /// `layer` 是放在頁面 `(x0, y0)` 的一塊（可以是整頁）。`nb3_only`（與 `layer` 同尺寸）
+    /// 標記的像素一律取 NB3。
+    fn composite(
+        &self,
+        layer: &RgbaImage,
+        x0: u32,
+        y0: u32,
+        is_background: bool,
+        nb3_only: Option<&Mask>,
+    ) -> RgbaImage {
         let (lw, lh) = layer.dimensions();
         let original = self.original.crop(BBox::new(
             x0 as i64,
@@ -75,7 +83,8 @@ impl<'a> LayerCompositor<'a> {
             for x in 0..ow {
                 let (gx, gy) = (x0 + x, y0 + y);
                 let opaque_enough = is_background || alpha_at(layer, x, y) == 255;
-                if opaque_enough && !self.covered[self.index(gx, gy)] {
+                let forced = nb3_only.is_some_and(|m| m.get(x, y));
+                if opaque_enough && !forced && !self.covered[self.index(gx, gy)] {
                     from_original.set(x, y, true);
                 }
                 if let Some(p) = layer.get_pixel_checked(x, y) {
@@ -108,12 +117,21 @@ impl<'a> LayerCompositor<'a> {
     /// 合成一個整頁物件圖層，並把它的不透明區記為下層的遮擋。
     #[cfg(test)]
     pub fn object(&mut self, layer: &RgbaImage) -> RgbaImage {
-        self.object_at(layer, 0, 0)
+        self.object_at(layer, 0, 0, None)
     }
 
     /// 同 [`object`](Self::object)，`layer` 是放在頁面 `(x0, y0)` 的裁切塊。
-    pub fn object_at(&mut self, layer: &RgbaImage, x0: u32, y0: u32) -> RgbaImage {
-        let out = self.composite(layer, x0, y0, false);
+    ///
+    /// `nb3_only`（與 `layer` 同尺寸）標記的像素即使完全不透明也取 NB3：下層文字的擦字範圍
+    /// 伸進物件的地方，原圖看到的是物件本身，去字只會把物件擦糊（設計文件 §6.5）。
+    pub fn object_at(
+        &mut self,
+        layer: &RgbaImage,
+        x0: u32,
+        y0: u32,
+        nb3_only: Option<&Mask>,
+    ) -> RgbaImage {
+        let out = self.composite(layer, x0, y0, false, nb3_only);
         let m = self.margin;
         let (lw, lh) = layer.dimensions();
         let mut footprint = Mask::new(lw + 2 * m, lh + 2 * m);
@@ -149,7 +167,7 @@ impl<'a> LayerCompositor<'a> {
 
     /// 合成背景（最後呼叫）。
     pub fn background(&self, layer: &RgbaImage) -> RgbaImage {
-        self.composite(layer, 0, 0, true)
+        self.composite(layer, 0, 0, true, None)
     }
 }
 
@@ -301,6 +319,21 @@ mod tests {
         assert_eq!(px(&out[0], 28, 16), FROM_ORIG);
     }
 
+    /// 指定的像素（下層文字的擦字範圍伸進物件）即使完全不透明也取 NB3。
+    #[test]
+    fn forced_pixels_take_nb3_even_when_opaque() {
+        let o = original();
+        let mut forced = Mask::new(W, W);
+        for y in 0..W {
+            for x in 0..16 {
+                forced.set(x, y, true);
+            }
+        }
+        let out = LayerCompositor::new(&o).object_at(&opaque(), 0, 0, Some(&forced));
+        assert_eq!(px(&out, 4, 16), FROM_NB3);
+        assert_eq!(px(&out, 28, 16), FROM_ORIG);
+    }
+
     #[test]
     fn occluder_mask_forces_nb3_background_under_vector_shape() {
         let o = original();
@@ -353,7 +386,7 @@ mod tests {
             c
         };
         let a = compositor().object(&full);
-        let b = compositor().object_at(&crop, 2, 2);
+        let b = compositor().object_at(&crop, 2, 2, None);
         assert_eq!(b.get_pixel(6, 18).0, FROM_ORIG, "未遮擋處取原圖");
         assert_ne!(b.get_pixel(21, 9).0, FROM_ORIG, "上層遮擋處不取原圖");
         for y in 0..28 {

@@ -251,6 +251,8 @@ fn plan_scene_page(
     let mut vision_texts = Vec::new();
     let mut erase_regions: Vec<EraseRegion> = Vec::new();
     let mut extra_erase = Mask::new(w, h);
+    // 擦字範圍的歸屬：像素外框與它的文字所在圖層（只記 SVG 文字；Vision 補上的字放最上層）。
+    let mut erase_owners: Vec<(BBox, usize)> = Vec::new();
     let mut vision_px_boxes: Vec<BBox> = Vec::new();
     let mut vision_only_blocks: HashSet<usize> = HashSet::new();
     let mut skipped_text = 0usize;
@@ -278,6 +280,8 @@ fn plan_scene_page(
         } else {
             for &(r, rot) in &anchored.erase_areas {
                 mark_rotated_rect(&mut extra_erase, r, rot, px_per_pt);
+                let b = px_box(text::rotated_bounds(r, rot), px_per_pt, ERASE_OWNER_PAD_PX);
+                erase_owners.push((b, anchored.layer_index));
             }
             svg_texts.insert((anchored.layer_index, anchored.item_index), anchored);
         }
@@ -287,6 +291,20 @@ fn plan_scene_page(
     for (bi, block) in text::counted_blocks(layout) {
         if vision_only_blocks.contains(&bi) {
             continue;
+        }
+        let b_px = block.bbox.scale(image_scale).clamp(w as i64, h as i64);
+        let owner = svg_texts
+            .values()
+            .filter(|t| {
+                boxes_overlap(
+                    &px_box(text::rotated_bounds(t.rect, t.rot_deg), px_per_pt, 0),
+                    &b_px,
+                )
+            })
+            .map(|t| t.layer_index)
+            .min();
+        if let Some(owner) = owner {
+            erase_owners.push((grow_box(b_px, ERASE_OWNER_PAD_PX), owner));
         }
         match build_text_box_and_erase(image, block, image_scale, env) {
             Some((_, erases)) => erase_regions.extend(erases),
@@ -340,7 +358,7 @@ fn plan_scene_page(
     drop(object_alpha);
 
     // ── 4. 去字後的原圖；原圖像素合成，由上而下 ──────────────────────────────
-    let erased = erase_text(
+    let (erased, erase_changed) = erase_text(
         image,
         layout.size_pt.0,
         &erase_regions,
@@ -364,7 +382,8 @@ fn plan_scene_page(
                 let Some(p) = placed.remove(&(li, ii)) else {
                     continue;
                 };
-                let out = compositor.object_at(&p.img, p.x0, p.y0);
+                let nb3_only = erased_under_object(&erase_changed, &erase_owners, li, &p);
+                let out = compositor.object_at(&p.img, p.x0, p.y0, nb3_only.as_ref());
                 let (ow, oh) = out.dimensions();
                 let png = if object_scale < 1.0 {
                     let tw = ((ow as f64 * object_scale).round() as u32).max(1);
@@ -466,8 +485,61 @@ fn plan_scene_page(
 /// SVG 幾何外擴的擦除量（像素）：SVG 字框是估算的，多留一點吃掉反鋸齒邊。
 const EXTRA_ERASE_GROW_PX: u32 = 3;
 
+/// 擦字歸屬外框的外擴量（像素）：涵蓋筆畫遮罩的受限膨脹（至多 16+2）與整塊擦除的 2 像素外框。
+const ERASE_OWNER_PAD_PX: i64 = 20;
+
+/// 投影片 pt 的矩形換成頁面像素外框，再外擴 `pad`。
+fn px_box(r: Rect, px_per_pt: (f64, f64), pad: i64) -> BBox {
+    BBox::new(
+        (r.left_pt * px_per_pt.0).floor() as i64 - pad,
+        (r.top_pt * px_per_pt.1).floor() as i64 - pad,
+        (r.right_pt * px_per_pt.0).ceil() as i64 + pad,
+        (r.bottom_pt * px_per_pt.1).ceil() as i64 + pad,
+    )
+}
+
+fn grow_box(b: BBox, pad: i64) -> BBox {
+    BBox::new(b.left - pad, b.top - pad, b.right + pad, b.bottom + pad)
+}
+
+fn boxes_overlap(a: &BBox, b: &BBox) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// 圖層 `layer_index` 之下的文字，其擦字範圍落在物件 `p` 內的像素（與 `p.img` 同尺寸）；沒有則 `None`。
+/// 物件在文字之上時，原圖那裡看到的是物件本身，去字只會把物件擦糊，所以改取 NB3
+///（設計文件 §6.5，停止點 C 核准）。物件在文字之下（卡片上的標題）不受影響。
+fn erased_under_object(
+    changed: &Mask,
+    owners: &[(BBox, usize)],
+    layer_index: usize,
+    p: &PlacedRaster,
+) -> Option<Mask> {
+    let (lw, lh) = p.img.dimensions();
+    let (px0, py0) = (p.x0 as i64, p.y0 as i64);
+    let mut out: Option<Mask> = None;
+    for (b, _) in owners.iter().filter(|(_, owner)| *owner < layer_index) {
+        let x0 = b.left.max(px0);
+        let y0 = b.top.max(py0);
+        let x1 = b.right.min(px0 + lw as i64).min(changed.width as i64);
+        let y1 = b.bottom.min(py0 + lh as i64).min(changed.height as i64);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if changed.get(x as u32, y as u32) {
+                    out.get_or_insert_with(|| Mask::new(lw, lh)).set(
+                        (x - px0) as u32,
+                        (y - py0) as u32,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 去字：本機流程在原圖上修補（設計文件 §6.5 依停止點 B 決定修改：文字區不取 NB3 像素）。
-/// 文字模式不是擦除、或關閉背景擦除時原圖不動。
+/// 文字模式不是擦除、或關閉背景擦除時原圖不動。回傳去字後的圖與擦過的像素。
 fn erase_text(
     image: &RgbImage,
     layout_width_pt: f64,
@@ -475,13 +547,13 @@ fn erase_text(
     extra: &Mask,
     options: &BuildOptions,
     custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
-) -> RgbImage {
+) -> (RgbImage, Mask) {
     let mut erased = image.clone();
     if !(options.erase_background_regions && options.text_mode == TextMode::Erase) {
-        return erased;
+        return (erased, Mask::new(image.width, image.height));
     }
     let mut guard = crate::lama_guard(options);
-    crate::erase_text_regions(
+    let mut changed = crate::erase_text_regions(
         &mut erased,
         layout_width_pt,
         image.width,
@@ -504,8 +576,9 @@ fn erase_text(
                 n2p_image::InpaintMethod::BackgroundSmooth,
             );
         }
+        or_mask(&mut changed, &mask);
     }
-    erased
+    (erased, changed)
 }
 
 /// 診斷輸出（`N2P_NB3_DEBUG`）：未配對的 Vision 框，以及設計文件 §6.8 字面版
@@ -1670,6 +1743,75 @@ mod tests {
             let p = plan.background.pixel(x, 290);
             assert!(near_grey(p, 200), "({x},290) = {p:?}");
         }
+    }
+
+    /// 標題文字（灰底深色筆畫）與一個物件；物件範圍內也有筆畫，代表擦字範圍伸進物件
+    ///（例如人物的臉被旁邊文字的擦字範圍蓋到）。原圖物件色 (160,30,30)，NB3 物件色 (200,0,0)，
+    /// 兩者差距小於對齊門檻。回傳物件圖片在頁面像素 (352..356, 90) 的顏色。
+    fn object_pixels_where_erase_reaches(object_above_text: bool) -> Vec<[u8; 4]> {
+        let obj = layer(
+            "obj",
+            vec![raster(rectf(300.0, 60.0, 100.0, 60.0), [200, 0, 0, 255])],
+        );
+        let title = layer("title", vec![text(TITLE, 100.0, 100.0)]);
+        let layers = if object_above_text {
+            vec![bg_layer(), title, obj]
+        } else {
+            vec![bg_layer(), obj, title]
+        };
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers,
+        };
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            blocks: vec![crate::nb3::text::tests::block(TITLE, 100, 72, 644, 108)],
+            ..Default::default()
+        };
+        let mut image = page_with_strokes(104, 640, 78, 102);
+        for y in 60..120 {
+            for x in 300..400 {
+                let stroke = (78..102).contains(&y) && (x - 104) % 8 < 3;
+                if !stroke {
+                    image.set_pixel(x, y, [160, 30, 30]);
+                }
+            }
+        }
+        let input = PageInput {
+            layout: &layout,
+            image: &image,
+            scene: Some(&scene),
+        };
+        let plan =
+            plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default(), None).unwrap();
+        let l = plan.layers.iter().find(|l| l.id == "obj").expect("obj");
+        let PlannedItem::Picture { png, rect, .. } = &l.items[0] else {
+            panic!("obj 應為圖片");
+        };
+        let img = image::load_from_memory(png).unwrap().to_rgba8();
+        // 測試頁 960 px 對 960 pt：1 px = 1 pt。
+        let (x0, y0) = (rect.left_pt.round() as u32, rect.top_pt.round() as u32);
+        (352..357)
+            .map(|x| img.get_pixel(x - x0, 90 - y0).0)
+            .collect()
+    }
+
+    fn is_nb3_red(p: [u8; 4]) -> bool {
+        p[0] >= 195 && p[1] <= 5 && p[2] <= 5
+    }
+
+    /// 物件在文字之上：擦字範圍落在物件上的像素取 NB3，不取被擦糊的原圖（停止點 C 核准）。
+    #[test]
+    fn object_above_text_takes_nb3_where_the_erase_reached_it() {
+        let px = object_pixels_where_erase_reaches(true);
+        assert!(px.iter().any(|&p| is_nb3_red(p)), "{px:?}");
+    }
+
+    /// 物件在文字之下（卡片上的標題）：維持去字後的原圖（停止點 B 決定），不換成 NB3。
+    #[test]
+    fn object_below_text_keeps_the_erased_original() {
+        let px = object_pixels_where_erase_reaches(false);
+        assert!(px.iter().all(|&p| !is_nb3_red(p)), "{px:?}");
     }
 
     /// 背景是滿版純色方塊：物件底下用方塊的顏色，其他地方取原圖；方塊本身不輸出成向量形狀。
