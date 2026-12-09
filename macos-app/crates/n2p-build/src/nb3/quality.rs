@@ -51,7 +51,7 @@ fn char_bag(text: &str) -> HashMap<char, usize> {
     bag
 }
 
-fn background_ok(scene: &Scene) -> bool {
+pub(crate) fn background_ok(scene: &Scene) -> bool {
     let Some(Item::Raster(r)) = scene.layers.first().and_then(|l| l.items.first()) else {
         return false;
     };
@@ -94,6 +94,30 @@ pub(crate) fn text_coverage(scene: &Scene, layout: &LayoutPage) -> Option<f64> {
     Some(hit as f64 / total as f64)
 }
 
+/// 任一文字框被 `mask` 蓋住的比例超過 [`MAX_BAKED_OVERLAP`] 時，回傳該比例。
+pub(crate) fn baked_overlap(mask: &Mask, text_px_boxes: &[BBox]) -> Option<f64> {
+    for b in text_px_boxes {
+        let area = ((b.right - b.left).max(0) * (b.bottom - b.top).max(0)) as f64;
+        if area <= 0.0 {
+            continue;
+        }
+        let bb = b.clamp(mask.width as i64, mask.height as i64);
+        let mut hit = 0usize;
+        for y in bb.top.max(0)..bb.bottom.max(0) {
+            for x in bb.left.max(0)..bb.right.max(0) {
+                if mask.get(x as u32, y as u32) {
+                    hit += 1;
+                }
+            }
+        }
+        let overlap = hit as f64 / area;
+        if overlap > MAX_BAKED_OVERLAP {
+            return Some(overlap);
+        }
+    }
+    None
+}
+
 /// 品質檢查，依序：背景、文字涵蓋率、文字烤進物件。
 ///
 /// - `object_alpha`：每個物件圖層（背景以外）的不透明區，像素座標。
@@ -113,28 +137,12 @@ pub(crate) fn check_scene(
     {
         return Err(QualityFail::TextCoverage { ratio });
     }
-    for b in text_px_boxes {
-        for (layer_id, mask) in object_alpha {
-            let bb = b.clamp(mask.width as i64, mask.height as i64);
-            let area = ((b.right - b.left).max(0) * (b.bottom - b.top).max(0)) as f64;
-            if area <= 0.0 {
-                continue;
-            }
-            let mut hit = 0usize;
-            for y in bb.top.max(0)..bb.bottom.max(0) {
-                for x in bb.left.max(0)..bb.right.max(0) {
-                    if mask.get(x as u32, y as u32) {
-                        hit += 1;
-                    }
-                }
-            }
-            let overlap = hit as f64 / area;
-            if overlap > MAX_BAKED_OVERLAP {
-                return Err(QualityFail::TextBakedIntoObject {
-                    layer_id: layer_id.clone(),
-                    overlap,
-                });
-            }
+    for (layer_id, mask) in object_alpha {
+        if let Some(overlap) = baked_overlap(mask, text_px_boxes) {
+            return Err(QualityFail::TextBakedIntoObject {
+                layer_id: layer_id.clone(),
+                overlap,
+            });
         }
     }
     Ok(())

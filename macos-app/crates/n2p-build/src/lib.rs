@@ -214,6 +214,20 @@ pub struct PageInput<'a> {
     pub layout: &'a LayoutPage,
     /// 已去水印（或未去水印）的頁面影像，像素座標。
     pub image: &'a RgbImage,
+    /// NB3 圖層場景。有值時改用場景組頁，品質檢查不過再退回本機流程。
+    pub scene: Option<&'a n2p_svgscene::Scene>,
+}
+
+/// 這一頁用哪條流程產生。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PageSource {
+    /// 本機流程（Vision＋LaMa＋SAM）。
+    #[default]
+    Local,
+    /// NB3 圖層場景。
+    Nb3,
+    /// 有 NB3 場景但退回本機流程；內容是原因。
+    Nb3Fallback(String),
 }
 
 /// 單頁建置的統計，方便診斷「為什麼某頁沒有文字」。
@@ -222,6 +236,7 @@ pub struct PageReport {
     pub text_boxes: usize,
     pub skipped_text: usize,
     pub pictures: usize,
+    pub source: PageSource,
 }
 
 /// 整體建置結果。
@@ -311,16 +326,29 @@ pub fn build_deck_with_hooks(
         if index > 0 {
             merge::append_slide(&mut deck, &template, 0).map_err(Error::Ooxml)?;
         }
-        let page_report = build_page(
-            &mut deck,
-            index,
-            input,
-            &slide_size,
-            options,
-            east_asian.as_deref(),
-            &latin,
-            custom_inpaint.as_deref_mut(),
-        )?;
+        let page_report = match input.scene {
+            Some(scene) => nb3::build_scene_page(
+                &mut deck,
+                index,
+                input,
+                scene,
+                &slide_size,
+                options,
+                east_asian.as_deref(),
+                &latin,
+                custom_inpaint.as_deref_mut(),
+            )?,
+            None => build_page(
+                &mut deck,
+                index,
+                input,
+                &slide_size,
+                options,
+                east_asian.as_deref(),
+                &latin,
+                custom_inpaint.as_deref_mut(),
+            )?,
+        };
         report.pages.push(page_report);
     }
 
@@ -2201,6 +2229,7 @@ mod tests {
         let inputs = vec![PageInput {
             layout: &layout,
             image: &image,
+            scene: None,
         }];
         let options = BuildOptions {
             extract_objects: true,
@@ -2222,6 +2251,7 @@ mod tests {
         let inputs = vec![PageInput {
             layout: &layout,
             image: &image,
+            scene: None,
         }];
         let (_, report) = build_deck(&inputs, &BuildOptions::default()).unwrap();
         assert_eq!(report.pages[0].pictures, 0);
@@ -2235,10 +2265,12 @@ mod tests {
             PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             },
             PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             },
         ];
         let (deck, report) = build_deck(&inputs, &BuildOptions::default()).unwrap();
@@ -2281,6 +2313,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &BuildOptions::default(),
         )
@@ -2346,6 +2379,7 @@ mod tests {
                 &[PageInput {
                     layout: &layout,
                     image: &image,
+                    scene: None,
                 }],
                 &options,
             )
@@ -2471,6 +2505,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2540,6 +2575,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2605,6 +2641,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2671,6 +2708,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2733,6 +2771,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2776,6 +2815,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2813,6 +2853,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &BuildOptions::default(),
         )
@@ -2869,6 +2910,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &BuildOptions::default(),
         )
@@ -2931,6 +2973,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2989,6 +3032,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
             &mut |_| true,

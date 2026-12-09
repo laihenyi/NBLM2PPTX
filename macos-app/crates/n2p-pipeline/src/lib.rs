@@ -84,6 +84,8 @@ pub struct ConvertOptions {
     /// 選配 Gemini 雲端語意精修與生成式背景修補設定（僅啟用 `cloud` feature 時可用）。
     #[cfg(feature = "cloud")]
     pub cloud: Option<n2p_cloud::CloudConfig>,
+    /// NB3 圖層場景目錄（開發用）：第 N 頁讀 `p{N}.svg`。只在 `build.extract_objects` 為真時生效。
+    pub nb3_svg_dir: Option<PathBuf>,
 }
 
 impl Default for ConvertOptions {
@@ -99,6 +101,7 @@ impl Default for ConvertOptions {
             work_dir: None,
             #[cfg(feature = "cloud")]
             cloud: None,
+            nb3_svg_dir: None,
         }
     }
 }
@@ -113,6 +116,21 @@ pub struct ConvertReport {
     pub pictures: usize,
     pub watermarks_removed: usize,
     pub output_bytes: u64,
+    /// 有用 NB3 圖層場景時的統計。
+    pub nb3: Option<Nb3Summary>,
+}
+
+/// NB3 圖層模式的統計。頁碼 1 起算。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Nb3Summary {
+    /// 用 NB3 場景產生的頁。
+    pub nb3_pages: Vec<usize>,
+    /// 退回本機流程的頁與原因。
+    pub fallbacks: Vec<(usize, String)>,
+    pub prompt_tokens: u64,
+    pub image_tokens: u64,
+    pub other_tokens: u64,
+    pub cost_usd: f64,
 }
 
 /// 轉換進度。頁序皆為 0 起算的「第幾個處理中的頁面」，`total` 是本次處理的頁數。
@@ -182,6 +200,8 @@ pub fn convert_with_progress(
     let mut images: Vec<RgbImage> = Vec::with_capacity(selected.len());
     let mut page_sizes_pt: Vec<(f64, f64)> = Vec::with_capacity(selected.len());
     let mut watermarks_removed = 0usize;
+    // 補白成 16:9 的頁：NB3 場景座標對應原頁面，不能直接套用。
+    let mut widened: Vec<bool> = Vec::with_capacity(selected.len());
 
     for (slot, page_num) in selected.iter().enumerate() {
         if !progress(Progress::Render {
@@ -205,6 +225,7 @@ pub fn convert_with_progress(
             }
         }
 
+        widened.push(options.widescreen && !n2p_image::is_widescreen(&image));
         let (image, size_pt) = if options.widescreen {
             widen_to_16x9(image, size_pt)
         } else {
@@ -228,10 +249,31 @@ pub fn convert_with_progress(
         resolve_layout(options, &images, &page_sizes_pt, &selected, total)?;
 
     // ── 3. 產生簡報 ───────────────────────────────────────────────────────
+    let nb3_dir = options
+        .nb3_svg_dir
+        .as_deref()
+        .filter(|_| options.build.extract_objects);
+    let scenes: Vec<Option<std::result::Result<n2p_svgscene::Scene, String>>> = selected
+        .iter()
+        .zip(&widened)
+        .map(|(page_num, widened)| {
+            let scene = load_scene(nb3_dir?, *page_num)?;
+            Some(if *widened {
+                Err("widescreen: 頁面補白成 16:9 後，場景座標對不上".to_owned())
+            } else {
+                scene
+            })
+        })
+        .collect();
     let inputs: Vec<PageInput<'_>> = layouts
         .iter()
         .zip(images.iter())
-        .map(|(layout, image)| PageInput { layout, image })
+        .zip(&scenes)
+        .map(|((layout, image), scene)| PageInput {
+            layout,
+            image,
+            scene: scene.as_ref().and_then(|s| s.as_ref().ok()),
+        })
         .collect();
 
     let total_pages = inputs.len();
@@ -258,7 +300,40 @@ pub fn convert_with_progress(
         pictures: report.pages.iter().map(|p| p.pictures).sum(),
         watermarks_removed,
         output_bytes: std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0),
+        nb3: nb3_dir.map(|_| nb3_summary(&selected, &scenes, &report.pages)),
     })
+}
+
+/// 讀 `dir/p{page}.svg`。檔案不存在時回傳 `None`（該頁走本機流程）。
+fn load_scene(dir: &Path, page: usize) -> Option<std::result::Result<n2p_svgscene::Scene, String>> {
+    let path = dir.join(format!("p{page}.svg"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("read: {e}"))),
+    };
+    Some(n2p_svgscene::parse(&text).map_err(|e| format!("parse: {e}")))
+}
+
+fn nb3_summary(
+    selected: &[usize],
+    scenes: &[Option<std::result::Result<n2p_svgscene::Scene, String>>],
+    pages: &[n2p_build::PageReport],
+) -> Nb3Summary {
+    let mut summary = Nb3Summary::default();
+    for ((page, scene), report) in selected.iter().zip(scenes).zip(pages) {
+        match (&report.source, scene) {
+            (n2p_build::PageSource::Nb3, _) => summary.nb3_pages.push(*page),
+            (n2p_build::PageSource::Nb3Fallback(reason), _) => {
+                summary.fallbacks.push((*page, reason.clone()));
+            }
+            (n2p_build::PageSource::Local, Some(Err(reason))) => {
+                summary.fallbacks.push((*page, reason.clone()));
+            }
+            (n2p_build::PageSource::Local, _) => {}
+        }
+    }
+    summary
 }
 
 /// 釋放 LaMa 與 SAM 的共用引擎。
@@ -503,6 +578,61 @@ mod tests {
         for bad in ["0-2", "3-1", "abc", "", "0"] {
             assert!(parse_page_range(bad).is_err(), "{bad:?} 應該被拒絕");
         }
+    }
+
+    fn nb3_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join("n2p-pipeline-tests").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    fn background_only_svg() -> String {
+        let png = RgbImage::filled(4, 4, [200, 200, 200]).to_png().unwrap();
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><image x="0" y="0" width="100" height="100" href="data:image/png;base64,{}"/></svg>"#,
+            n2p_core::b64::encode(&png)
+        )
+    }
+
+    #[test]
+    fn nb3_svg_dir_routes_each_page_by_its_file() {
+        let svg = background_only_svg();
+        let dir = nb3_dir("nb3-route", &[("p1.svg", "<svg"), ("p2.svg", &svg)]);
+        let mut options = ConvertOptions {
+            layout: LayoutSource::None,
+            inpaint: false,
+            nb3_svg_dir: Some(dir),
+            ..Default::default()
+        };
+        options.build.extract_objects = true;
+        let report = convert(&example_pdf(), &temp_out("nb3-route.pptx"), &options).unwrap();
+        let nb3 = report.nb3.expect("有 NB3 統計");
+        assert_eq!(nb3.nb3_pages, vec![2]);
+        assert_eq!(nb3.fallbacks.len(), 1, "{:?}", nb3.fallbacks);
+        assert_eq!(nb3.fallbacks[0].0, 1);
+        assert!(
+            nb3.fallbacks[0].1.starts_with("parse:"),
+            "{:?}",
+            nb3.fallbacks
+        );
+    }
+
+    #[test]
+    fn nb3_svg_dir_is_ignored_without_extract_objects() {
+        let svg = background_only_svg();
+        let dir = nb3_dir("nb3-ignored", &[("p1.svg", &svg)]);
+        let options = ConvertOptions {
+            layout: LayoutSource::None,
+            inpaint: false,
+            nb3_svg_dir: Some(dir),
+            ..Default::default()
+        };
+        let report = convert(&example_pdf(), &temp_out("nb3-ignored.pptx"), &options).unwrap();
+        assert!(report.nb3.is_none());
     }
 
     #[test]

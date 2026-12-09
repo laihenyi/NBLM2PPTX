@@ -2502,6 +2502,7 @@ dependencies = [
  "n2p-mineru",
  "n2p-ooxml",
  "n2p-pdf",
+ "n2p-svgscene",
  "n2p-vision",
  "serde_json",
  "thiserror 2.0.21",

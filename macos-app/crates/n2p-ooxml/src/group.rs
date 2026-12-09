@@ -6,6 +6,7 @@
 use crate::emu::Rect;
 use crate::picture::Picture;
 use crate::shape::{AutoShape, TextBox};
+use crate::vector::VectorShape;
 use crate::xml::Element;
 
 /// 可放進 `<p:grpSp>` 的成員形狀。
@@ -14,6 +15,7 @@ pub enum GroupMember {
     AutoShape(AutoShape),
     TextBox(TextBox),
     Picture(Picture),
+    Vector(VectorShape),
 }
 
 impl GroupMember {
@@ -22,6 +24,7 @@ impl GroupMember {
             Self::AutoShape(s) => s.build(shape_id),
             Self::TextBox(t) => t.build(shape_id),
             Self::Picture(p) => p.build(shape_id),
+            Self::Vector(v) => v.build(shape_id),
         }
     }
 }

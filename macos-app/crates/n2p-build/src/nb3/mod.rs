@@ -1,9 +1,1074 @@
 //! NB3（Nano Banana 3）圖層模式：把 [`n2p_svgscene::Scene`] 組成可編輯的投影片。
-
-// Task 8 的 build_page_from_scene 接上之前，這些函式只有測試在用。
-#![allow(dead_code)]
+//!
+//! 流程（設計文件 §6）：放置圖片 → 品質檢查 → 原圖像素合成（由上而下）→ 依圖層順序輸出。
+//! 品質檢查或組裝失敗時退回本機流程，並在 [`PageReport::source`] 記下原因。
 
 pub(crate) mod composite;
 pub(crate) mod quality;
 pub(crate) mod raster;
 pub(crate) mod text;
+
+use std::collections::HashMap;
+use std::fmt;
+
+use image::RgbaImage;
+use n2p_core::{BBox, RgbImage};
+use n2p_image::Mask;
+use n2p_image::composite::DEFAULT_FEATHER_PX;
+use n2p_ooxml::{
+    Anchor, AutoFit, Deck, Fill, GeomCmd, Geometry, GradStop, GroupMember, GroupShape, LineSpec,
+    Picture, Rect, RichItem, RichParagraph, SlideSize, TextBox, TextRun, VectorShape, Wrap,
+    emu_from_pt,
+};
+use n2p_svgscene::{Clip, Geom, Item, Paint, PathCmd, Scene, Shape};
+
+use crate::{
+    BackgroundResolution, BuildOptions, CustomInpaintHook, EraseRegion, Error, PageInput,
+    PageReport, PageSource, Result, TextEnv, TextMode, build_page, build_text_box_and_erase,
+    elements, prepare_background, resize_to,
+};
+use composite::LayerCompositor;
+use quality::QualityFail;
+use raster::PageMap;
+use text::{AnchoredText, TextSource};
+
+/// 形狀名稱裡圖層 id 的最大字元數。
+const MAX_ID_CHARS: usize = 40;
+
+/// 場景座標（viewBox 單位）→ 投影片 pt。x、y 各自縮放。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SlideMap {
+    pub sx: f64,
+    pub sy: f64,
+    ox: f64,
+    oy: f64,
+}
+
+impl SlideMap {
+    pub fn new(view_box: (f64, f64, f64, f64), slide_w_pt: f64, slide_h_pt: f64) -> Self {
+        let (ox, oy, vw, vh) = view_box;
+        Self {
+            sx: slide_w_pt / vw.max(f64::EPSILON),
+            sy: slide_h_pt / vh.max(f64::EPSILON),
+            ox,
+            oy,
+        }
+    }
+
+    pub fn pt(&self, x: f64, y: f64) -> (f64, f64) {
+        ((x - self.ox) * self.sx, (y - self.oy) * self.sy)
+    }
+
+    fn mean_scale(&self) -> f64 {
+        (self.sx + self.sy) / 2.0
+    }
+}
+
+/// 圖層 id 只留 `[A-Za-z0-9_-]`（其他字元換成 `_`），最多 [`MAX_ID_CHARS`] 字。
+pub(crate) fn sanitize_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_ID_CHARS)
+        .collect()
+}
+
+/// 形狀名稱 `NB3_<layer-id>_<kind>_<n>`。
+pub(crate) fn item_name(layer_id: &str, kind: &str, n: usize) -> String {
+    format!("NB3_{}_{kind}_{n}", sanitize_id(layer_id))
+}
+
+/// 退回本機流程的原因。
+#[derive(Debug)]
+pub(crate) enum Nb3Fallback {
+    Quality(QualityFail),
+    Build(String),
+}
+
+impl fmt::Display for Nb3Fallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Quality(q) => write!(f, "{q}"),
+            Self::Build(msg) => write!(f, "build: {msg}"),
+        }
+    }
+}
+
+/// 一頁要輸出的內容（尚未寫入簡報）。
+struct ScenePlan {
+    /// 合成後的背景，與原圖同尺寸。
+    background: RgbImage,
+    layers: Vec<PlannedLayer>,
+    /// 只有 Vision 看到的文字（放在最上層）與其擦除範圍。
+    vision_texts: Vec<TextBox>,
+    vision_erases: Vec<EraseRegion>,
+    skipped_text: usize,
+}
+
+struct PlannedLayer {
+    id: String,
+    items: Vec<PlannedItem>,
+}
+
+enum PlannedItem {
+    Picture {
+        name: String,
+        png: Vec<u8>,
+        rect: Rect,
+    },
+    Vector(VectorShape),
+    Text(TextBox),
+}
+
+impl PlannedItem {
+    fn rect(&self) -> Rect {
+        match self {
+            Self::Picture { rect, .. } => *rect,
+            Self::Vector(v) => v.rect,
+            Self::Text(t) => t.rect,
+        }
+    }
+}
+
+/// 一張裁到 alpha 外框（外加羽化寬度）的物件圖片，左上角在頁面 `(x0, y0)`。
+struct PlacedRaster {
+    x0: u32,
+    y0: u32,
+    img: RgbaImage,
+}
+
+/// 用 NB3 場景組一頁；品質檢查或組裝失敗時改用本機流程。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_scene_page(
+    deck: &mut Deck,
+    index: usize,
+    input: &PageInput<'_>,
+    scene: &Scene,
+    slide_size: &SlideSize,
+    options: &BuildOptions,
+    east_asian_font: Option<&str>,
+    latin_font: &str,
+    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
+) -> Result<PageReport> {
+    let layout = input.layout;
+    if layout.size_pt.0 <= 0.0 || layout.size_pt.1 <= 0.0 {
+        return Err(Error::BadPageSize(format!("{:?}", layout.size_pt)));
+    }
+    let (slide_cx, slide_cy) = slide_size.emu();
+    let slide_width_pt = slide_cx as f64 / 12_700.0;
+    let slide_height_pt = slide_cy as f64 / 12_700.0;
+    let env = TextEnv {
+        scale: slide_width_pt / layout.size_pt.0,
+        layout_width_pt: layout.size_pt.0,
+        slide_width_pt,
+        slide_height_pt,
+        latin_font,
+        east_asian_font,
+        text_autofit: options.text_autofit,
+        text_mode: options.text_mode,
+    };
+    match plan_scene_page(input, scene, &env) {
+        Ok(plan) => emit_scene_page(deck, index, input, plan, options, custom_inpaint),
+        Err(fallback) => {
+            let mut report = build_page(
+                deck,
+                index,
+                input,
+                slide_size,
+                options,
+                east_asian_font,
+                latin_font,
+                custom_inpaint,
+            )?;
+            report.source = PageSource::Nb3Fallback(fallback.to_string());
+            Ok(report)
+        }
+    }
+}
+
+/// 計算一頁的所有輸出（不寫入簡報）。品質檢查不過時回傳 [`Nb3Fallback`]。
+fn plan_scene_page(
+    input: &PageInput<'_>,
+    scene: &Scene,
+    env: &TextEnv<'_>,
+) -> std::result::Result<ScenePlan, Nb3Fallback> {
+    if !quality::background_ok(scene) {
+        return Err(Nb3Fallback::Quality(QualityFail::NoBackground));
+    }
+    let layout = input.layout;
+    let image = input.image;
+    let (w, h) = (image.width, image.height);
+    let image_scale = w as f64 / layout.size_pt.0;
+    let pmap = PageMap::new(scene.view_box, w, h);
+    let smap = SlideMap::new(scene.view_box, env.slide_width_pt, env.slide_height_pt);
+    let px_per_pt = (
+        w as f64 / env.slide_width_pt.max(f64::EPSILON),
+        h as f64 / env.slide_height_pt.max(f64::EPSILON),
+    );
+    let build_err = |what: &str, e: &dyn fmt::Display| Nb3Fallback::Build(format!("{what}：{e}"));
+
+    // ── 1. 文字：SVG 文字配對 Vision；只有 Vision 看到的照本機方式補上 ──────
+    let mut text_mask = Mask::new(w, h);
+    let mut svg_texts: HashMap<(usize, usize), AnchoredText> = HashMap::new();
+    let mut vision_texts = Vec::new();
+    let mut vision_erases: Vec<EraseRegion> = Vec::new();
+    let mut vision_px_boxes: Vec<BBox> = Vec::new();
+    let mut skipped_text = 0usize;
+    for anchored in text::anchor_texts(scene, layout, smap.sx, smap.sy, env.scale) {
+        if anchored.source == TextSource::VisionOnly {
+            let block = &layout.blocks[anchored.item_index];
+            match build_text_box_and_erase(image, block, image_scale, env) {
+                Some((mut text_box, erases)) => {
+                    text_box.name = format!("NB3_vision_text_{}", vision_texts.len() + 1);
+                    vision_texts.push(text_box);
+                    vision_px_boxes.push(block.bbox.scale(image_scale).clamp(w as i64, h as i64));
+                    for erase in &erases {
+                        or_mask(&mut text_mask, &erase.mask);
+                    }
+                    vision_erases.extend(erases);
+                }
+                None => skipped_text += 1,
+            }
+        } else {
+            let r = anchored.rect;
+            mark_rect(
+                &mut text_mask,
+                r.left_pt * px_per_pt.0,
+                r.top_pt * px_per_pt.1,
+                r.right_pt * px_per_pt.0,
+                r.bottom_pt * px_per_pt.1,
+            );
+            svg_texts.insert((anchored.layer_index, anchored.item_index), anchored);
+        }
+    }
+
+    // ── 2. 物件圖片：放到頁面像素，裁到 alpha 外框 ─────────────────────────
+    let mut placed: HashMap<(usize, usize), PlacedRaster> = HashMap::new();
+    let mut object_alpha: Vec<(String, Mask)> = Vec::new();
+    for (li, layer) in scene.layers.iter().enumerate() {
+        let mut layer_alpha: Option<Mask> = None;
+        for (ii, item) in layer.items.iter().enumerate() {
+            let Item::Raster(r) = item else { continue };
+            if (li, ii) == (0, 0) {
+                continue;
+            }
+            let full = raster::place_raster(r, &pmap, w, h)
+                .map_err(|e| build_err(&format!("圖層 {}", layer.id), &e))?;
+            let Some(p) = crop_to_alpha(&full, DEFAULT_FEATHER_PX) else {
+                continue;
+            };
+            let m = layer_alpha.get_or_insert_with(|| Mask::new(w, h));
+            for (x, y, px) in p.img.enumerate_pixels() {
+                if px[3] > 0 {
+                    m.set(p.x0 + x, p.y0 + y, true);
+                }
+            }
+            placed.insert((li, ii), p);
+        }
+        if let Some(m) = layer_alpha {
+            object_alpha.push((layer.id.clone(), m));
+        }
+    }
+
+    // ── 3. 品質檢查 ──────────────────────────────────────────────────────
+    quality::check_scene(scene, layout, &object_alpha, &vision_px_boxes)
+        .map_err(Nb3Fallback::Quality)?;
+    drop(object_alpha);
+
+    // ── 4. 原圖像素合成，由上而下 ──────────────────────────────────────────
+    let mut compositor = LayerCompositor::new(image, &text_mask);
+    let mut planned: HashMap<(usize, usize), PlannedItem> = HashMap::new();
+    let order: Vec<(usize, usize)> = scene
+        .layers
+        .iter()
+        .enumerate()
+        .flat_map(|(li, l)| (0..l.items.len()).map(move |ii| (li, ii)))
+        .filter(|&key| key != (0, 0))
+        .collect();
+    for &(li, ii) in order.iter().rev() {
+        match &scene.layers[li].items[ii] {
+            Item::Raster(_) => {
+                let Some(p) = placed.remove(&(li, ii)) else {
+                    continue;
+                };
+                let out = compositor.object_at(&p.img, p.x0, p.y0);
+                let png = encode_png(&out).map_err(|e| build_err("PNG", &e))?;
+                let rect = Rect::ltrb(
+                    p.x0 as f64 / px_per_pt.0,
+                    p.y0 as f64 / px_per_pt.1,
+                    (p.x0 + out.width()) as f64 / px_per_pt.0,
+                    (p.y0 + out.height()) as f64 / px_per_pt.1,
+                );
+                planned.insert(
+                    (li, ii),
+                    PlannedItem::Picture {
+                        name: String::new(),
+                        png,
+                        rect,
+                    },
+                );
+            }
+            Item::Shape(shape) => {
+                let Some(vector) = vector_from_shape(shape, "", &smap) else {
+                    continue;
+                };
+                compositor.occlude(&shape_coverage(shape, &pmap, w, h));
+                planned.insert((li, ii), PlannedItem::Vector(vector));
+            }
+            Item::Text(_) => {
+                if let Some(anchored) = svg_texts.get(&(li, ii)) {
+                    planned.insert((li, ii), PlannedItem::Text(text_box_from(anchored, env)));
+                }
+            }
+        }
+    }
+    let Item::Raster(bg) = &scene.layers[0].items[0] else {
+        return Err(Nb3Fallback::Quality(QualityFail::NoBackground));
+    };
+    let bg_full = raster::place_raster(bg, &pmap, w, h).map_err(|e| build_err("背景", &e))?;
+    let bg_rgba = compositor.background(&bg_full);
+    let mut background = RgbImage::new(w, h);
+    for (x, y, p) in bg_rgba.enumerate_pixels() {
+        background.set_pixel(x, y, [p[0], p[1], p[2]]);
+    }
+
+    // ── 5. 依圖層順序命名 ─────────────────────────────────────────────────
+    let mut layers = Vec::with_capacity(scene.layers.len());
+    for (li, layer) in scene.layers.iter().enumerate() {
+        let mut counts = [0usize; 3];
+        let mut items = Vec::new();
+        for ii in 0..layer.items.len() {
+            let Some(mut item) = planned.remove(&(li, ii)) else {
+                continue;
+            };
+            let (slot, kind) = match &item {
+                PlannedItem::Picture { .. } => (0, "pic"),
+                PlannedItem::Vector(_) => (1, "shape"),
+                PlannedItem::Text(_) => (2, "text"),
+            };
+            counts[slot] += 1;
+            let name = item_name(&layer.id, kind, counts[slot]);
+            match &mut item {
+                PlannedItem::Picture { name: n, .. } => *n = name,
+                PlannedItem::Vector(v) => v.name = name,
+                PlannedItem::Text(t) => t.name = name,
+            }
+            items.push(item);
+        }
+        if !items.is_empty() {
+            layers.push(PlannedLayer {
+                id: layer.id.clone(),
+                items,
+            });
+        }
+    }
+
+    Ok(ScenePlan {
+        background,
+        layers,
+        vision_texts,
+        vision_erases,
+        skipped_text,
+    })
+}
+
+/// 把規劃好的內容寫入第 `index` 頁。
+fn emit_scene_page(
+    deck: &mut Deck,
+    index: usize,
+    input: &PageInput<'_>,
+    plan: ScenePlan,
+    options: &BuildOptions,
+    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
+) -> Result<PageReport> {
+    let mut report = PageReport {
+        skipped_text: plan.skipped_text,
+        source: PageSource::Nb3,
+        ..Default::default()
+    };
+
+    // 背景：比照本機流程的解析度與 JPEG 條件；只有 Vision 看到的文字另外擦掉。
+    let (bg_bytes, bg_ext) =
+        if plan.vision_erases.is_empty() || options.text_mode != TextMode::Erase {
+            encode_background(&plan.background, input.layout.size_pt, options)?
+        } else {
+            let bg_input = PageInput {
+                layout: input.layout,
+                image: &plan.background,
+                scene: None,
+            };
+            let no_objects = BuildOptions {
+                extract_objects: false,
+                ..options.clone()
+            };
+            let (bytes, ext, _) =
+                prepare_background(&bg_input, &no_objects, &plan.vision_erases, custom_inpaint)?;
+            (bytes, ext)
+        };
+    deck.set_background_picture(index, bg_bytes, bg_ext)
+        .map_err(Error::Ooxml)?;
+
+    for layer in plan.layers {
+        if layer.items.len() >= 2 {
+            let rect = layer
+                .items
+                .iter()
+                .map(PlannedItem::rect)
+                .reduce(union_rect)
+                .expect("至少兩個項目");
+            let mut members = Vec::with_capacity(layer.items.len());
+            for item in layer.items {
+                members.push(match item {
+                    PlannedItem::Picture { name, png, rect } => {
+                        let rid = deck.add_image(index, png, "png").map_err(Error::Ooxml)?;
+                        report.pictures += 1;
+                        GroupMember::Picture(Picture::new(name, rid, rect))
+                    }
+                    PlannedItem::Vector(v) => GroupMember::Vector(v),
+                    PlannedItem::Text(t) => {
+                        report.text_boxes += 1;
+                        GroupMember::TextBox(t)
+                    }
+                });
+            }
+            let group =
+                GroupShape::new(format!("NB3_{}", sanitize_id(&layer.id)), rect).members(members);
+            deck.push_group(index, &group).map_err(Error::Ooxml)?;
+        } else {
+            for item in layer.items {
+                match item {
+                    PlannedItem::Picture { name, png, rect } => {
+                        deck.push_picture(index, png, "png", rect, &name)
+                            .map_err(Error::Ooxml)?;
+                        report.pictures += 1;
+                    }
+                    PlannedItem::Vector(v) => {
+                        deck.push_vector_shape(index, &v).map_err(Error::Ooxml)?;
+                    }
+                    PlannedItem::Text(t) => {
+                        deck.push_text_box(index, &t).map_err(Error::Ooxml)?;
+                        report.text_boxes += 1;
+                    }
+                }
+            }
+        }
+    }
+    for text_box in &plan.vision_texts {
+        deck.push_text_box(index, text_box).map_err(Error::Ooxml)?;
+        report.text_boxes += 1;
+    }
+    Ok(report)
+}
+
+/// 背景編碼：解析度與 JPEG 條件與本機流程相同（不載入 LaMa）。
+fn encode_background(
+    image: &RgbImage,
+    layout_size_pt: (f64, f64),
+    options: &BuildOptions,
+) -> Result<(Vec<u8>, &'static str)> {
+    let image = match options.background_resolution {
+        BackgroundResolution::FullImage => image.clone(),
+        BackgroundResolution::PageSize => resize_to(
+            image,
+            layout_size_pt.0.round().max(1.0) as u32,
+            layout_size_pt.1.round().max(1.0) as u32,
+        )?,
+    };
+    let allow_smart_jpeg = options.background_resolution == BackgroundResolution::FullImage
+        && options.smart_jpeg_background;
+    elements::encode_background_image(&image, allow_smart_jpeg)
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    Rect::ltrb(
+        a.left_pt.min(b.left_pt),
+        a.top_pt.min(b.top_pt),
+        a.right_pt.max(b.right_pt),
+        a.bottom_pt.max(b.bottom_pt),
+    )
+}
+
+fn or_mask(dst: &mut Mask, src: &Mask) {
+    let Some(b) = src.bbox() else { return };
+    let b = b.clamp(dst.width as i64, dst.height as i64);
+    for y in b.top.max(0)..b.bottom.max(0) {
+        for x in b.left.max(0)..b.right.max(0) {
+            if src.get(x as u32, y as u32) {
+                dst.set(x as u32, y as u32, true);
+            }
+        }
+    }
+}
+
+fn mark_rect(mask: &mut Mask, l: f64, t: f64, r: f64, b: f64) {
+    let x0 = l.floor().max(0.0) as u32;
+    let y0 = t.floor().max(0.0) as u32;
+    let x1 = (r.ceil().max(0.0) as u32).min(mask.width);
+    let y1 = (b.ceil().max(0.0) as u32).min(mask.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            mask.set(x, y, true);
+        }
+    }
+}
+
+/// 裁到 alpha > 0 的外框再外擴 `pad` 像素；全透明時回傳 `None`。
+fn crop_to_alpha(full: &RgbaImage, pad: u32) -> Option<PlacedRaster> {
+    let (w, h) = full.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for (x, y, p) in full.enumerate_pixels() {
+        if p[3] > 0 {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+    }
+    if x0 >= x1 {
+        return None;
+    }
+    let (x0, y0) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
+    let (x1, y1) = ((x1 + pad).min(w), (y1 + pad).min(h));
+    let img = image::imageops::crop_imm(full, x0, y0, x1 - x0, y1 - y0).to_image();
+    Some(PlacedRaster { x0, y0, img })
+}
+
+fn encode_png(img: &RgbaImage) -> std::result::Result<Vec<u8>, image::ImageError> {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img.clone())
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(png)
+}
+
+/// 形狀在頁面像素上的覆蓋範圍（填色區 ∪ 線條）。
+fn shape_coverage(shape: &Shape, map: &PageMap, w: u32, h: u32) -> Mask {
+    let has_fill = !matches!(shape.fill, Paint::None);
+    let mut mask = match (&shape.geom, has_fill) {
+        (Geom::Rect { rect, rx }, true) => raster::clip_mask(
+            &Clip::Rect {
+                rect: *rect,
+                rx: *rx,
+            },
+            map,
+            w,
+            h,
+        ),
+        (Geom::Path(cmds), true) => raster::fill_path_mask(cmds, map, w, h),
+        _ => Mask::new(w, h),
+    };
+    if let Some(stroke) = &shape.stroke {
+        let width_px = stroke.width * (map.sx + map.sy) / 2.0;
+        let outline = raster::stroke_mask(&geom_cmds(&shape.geom), width_px, map, w, h);
+        or_mask(&mut mask, &outline);
+    }
+    mask
+}
+
+/// 幾何轉成路徑指令（場景座標）。圓角矩形的外框以直角近似。
+fn geom_cmds(geom: &Geom) -> Vec<PathCmd> {
+    match geom {
+        Geom::Rect { rect, .. } => vec![
+            PathCmd::MoveTo(rect.x, rect.y),
+            PathCmd::LineTo(rect.right(), rect.y),
+            PathCmd::LineTo(rect.right(), rect.bottom()),
+            PathCmd::LineTo(rect.x, rect.bottom()),
+            PathCmd::Close,
+        ],
+        Geom::Path(cmds) => cmds.clone(),
+        Geom::Line { x1, y1, x2, y2 } => vec![PathCmd::MoveTo(*x1, *y1), PathCmd::LineTo(*x2, *y2)],
+    }
+}
+
+/// 路徑所有點（含控制點）的外框，投影片 pt。
+fn cmds_bounds_pt(cmds: &[PathCmd], map: &SlideMap) -> Option<Rect> {
+    let mut pts = Vec::new();
+    for c in cmds {
+        match *c {
+            PathCmd::MoveTo(x, y) | PathCmd::LineTo(x, y) => pts.push(map.pt(x, y)),
+            PathCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                pts.push(map.pt(x1, y1));
+                pts.push(map.pt(x2, y2));
+                pts.push(map.pt(x, y));
+            }
+            PathCmd::Close => {}
+        }
+    }
+    let first = *pts.first()?;
+    let (mut l, mut t, mut r, mut b) = (first.0, first.1, first.0, first.1);
+    for (x, y) in pts {
+        l = l.min(x);
+        t = t.min(y);
+        r = r.max(x);
+        b = b.max(y);
+    }
+    Some(Rect::ltrb(l, t, r, b))
+}
+
+/// 場景形狀 → 原生向量形狀。外框退化（寬高皆 0）或沒有填色也沒有線條時回傳 `None`。
+pub(crate) fn vector_from_shape(shape: &Shape, name: &str, map: &SlideMap) -> Option<VectorShape> {
+    let fill_paint = match shape.geom {
+        Geom::Line { .. } => &Paint::None,
+        _ => &shape.fill,
+    };
+    if matches!(fill_paint, Paint::None) && shape.stroke.is_none() {
+        return None;
+    }
+    let (rect, geom) = match &shape.geom {
+        Geom::Rect { rect, rx } => {
+            let (l, t) = map.pt(rect.x, rect.y);
+            let (r, b) = map.pt(rect.right(), rect.bottom());
+            let rect_pt = Rect::ltrb(l, t, r, b);
+            let short = rect_pt.width_pt().min(rect_pt.height_pt());
+            let geom = if *rx <= 0.0 || short <= 0.0 {
+                Geometry::Preset {
+                    prst: "rect".into(),
+                    adj: None,
+                }
+            } else {
+                let radius_pt = rx * map.mean_scale();
+                let adj = (radius_pt / short * 100_000.0).round().min(50_000.0) as u32;
+                Geometry::Preset {
+                    prst: "roundRect".into(),
+                    adj: Some(adj),
+                }
+            };
+            (rect_pt, geom)
+        }
+        other => {
+            let cmds = geom_cmds(other);
+            let rect = cmds_bounds_pt(&cmds, map)?;
+            let local = |x: f64, y: f64| {
+                let (px, py) = map.pt(x, y);
+                (
+                    emu_from_pt(px - rect.left_pt),
+                    emu_from_pt(py - rect.top_pt),
+                )
+            };
+            let geom_cmds = cmds
+                .iter()
+                .map(|c| match *c {
+                    PathCmd::MoveTo(x, y) => {
+                        let (a, b) = local(x, y);
+                        GeomCmd::MoveTo(a, b)
+                    }
+                    PathCmd::LineTo(x, y) => {
+                        let (a, b) = local(x, y);
+                        GeomCmd::LineTo(a, b)
+                    }
+                    PathCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                        let (a, b) = local(x1, y1);
+                        let (c2, d) = local(x2, y2);
+                        let (e, f) = local(x, y);
+                        GeomCmd::CubicTo(a, b, c2, d, e, f)
+                    }
+                    PathCmd::Close => GeomCmd::Close,
+                })
+                .collect();
+            let geom = Geometry::Custom {
+                w: emu_from_pt(rect.width_pt()).max(1),
+                h: emu_from_pt(rect.height_pt()).max(1),
+                cmds: geom_cmds,
+            };
+            (rect, geom)
+        }
+    };
+    if rect.width_pt() <= 0.0 && rect.height_pt() <= 0.0 {
+        return None;
+    }
+    Some(VectorShape {
+        name: name.to_owned(),
+        rect,
+        geom,
+        fill: fill_from(fill_paint, rect, map),
+        line: shape.stroke.map(|s| LineSpec {
+            rgb: s.rgb,
+            alpha: s.alpha,
+            width_pt: s.width * map.mean_scale(),
+        }),
+        effects: Vec::new(),
+        rot_deg: 0.0,
+    })
+}
+
+fn fill_from(paint: &Paint, rect: Rect, map: &SlideMap) -> Fill {
+    let stops = |stops: &[n2p_svgscene::Stop]| {
+        stops
+            .iter()
+            .map(|s| GradStop {
+                pos: s.offset,
+                rgb: s.rgb,
+                alpha: s.alpha,
+            })
+            .collect::<Vec<_>>()
+    };
+    match paint {
+        Paint::None => Fill::None,
+        Paint::Solid { rgb, alpha } => Fill::Solid {
+            rgb: *rgb,
+            alpha: *alpha,
+        },
+        Paint::Linear {
+            stops: s,
+            x1,
+            y1,
+            x2,
+            y2,
+        } => {
+            let angle = ((y2 - y1) * map.sy)
+                .atan2((x2 - x1) * map.sx)
+                .to_degrees()
+                .rem_euclid(360.0);
+            Fill::Linear {
+                stops: stops(s),
+                angle_deg: angle,
+            }
+        }
+        Paint::Radial {
+            stops: s, cx, cy, ..
+        } => {
+            let (px, py) = map.pt(*cx, *cy);
+            let fx = (px - rect.left_pt) / rect.width_pt().max(f64::EPSILON);
+            let fy = (py - rect.top_pt) / rect.height_pt().max(f64::EPSILON);
+            Fill::Radial {
+                stops: stops(s),
+                center: (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0)),
+            }
+        }
+    }
+}
+
+/// SVG 文字（已用 Vision 校正位置與字級）→ 文字框，每行一個段落。
+///
+/// `a:latin` 用 SVG 指定的字型；`a:ea` 用簡報挑好的東亞字型（SVG 的字型多半是網頁字型，
+/// 不一定有中日韓字形）。沒有東亞字型時才沿用 SVG 字型。
+fn text_box_from(anchored: &AnchoredText, env: &TextEnv<'_>) -> TextBox {
+    let latin = anchored.family.as_deref().unwrap_or(env.latin_font);
+    let mut text_box = TextBox::new(String::new(), anchored.lines.join("\n"), anchored.rect)
+        .font(latin, anchored.font_size_pt)
+        .color(anchored.rgb)
+        .align(anchored.align)
+        .bold(anchored.bold)
+        .wrap(Wrap::None)
+        .rich_paragraphs(
+            anchored
+                .lines
+                .iter()
+                .map(|line| RichParagraph {
+                    items: vec![RichItem::Run(TextRun::new(line.clone()))],
+                    ..Default::default()
+                })
+                .collect(),
+        );
+    text_box.anchor = Anchor::Top;
+    if let Some(ea) = env.east_asian_font.or(anchored.family.as_deref()) {
+        text_box = text_box.east_asian_font(ea);
+    }
+    if env.text_autofit {
+        text_box = text_box.autofit(AutoFit::Normal);
+    }
+    text_box
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BuildOptions, PageInput, PageSource, build_deck};
+    use n2p_core::RgbImage;
+    use n2p_layout::LayoutPage;
+    use n2p_ooxml::xml::{Document, Node};
+    use n2p_ooxml::{Fill, Geometry};
+    use n2p_svgscene::{
+        Geom, Item, Layer, Paint, Raster, RectF, Scene, Shape, TextAnchor, TextItem, TextLine,
+        TextRunSpec,
+    };
+
+    fn png_b64(w: u32, h: u32, rgba: [u8; 4]) -> String {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        n2p_core::b64::encode(&png)
+    }
+
+    fn rectf(x: f64, y: f64, w: f64, h: f64) -> RectF {
+        RectF { x, y, w, h }
+    }
+
+    fn raster(rect: RectF, rgba: [u8; 4]) -> Item {
+        Item::Raster(Raster {
+            mime: "image/png".into(),
+            data_b64: png_b64(4, 4, rgba),
+            rect,
+            clip: None,
+            opacity: 1.0,
+        })
+    }
+
+    fn rect_shape(rect: RectF, rx: f64) -> Shape {
+        Shape {
+            geom: Geom::Rect { rect, rx },
+            fill: Paint::Solid {
+                rgb: [0x30, 0x60, 0x90],
+                alpha: 1.0,
+            },
+            stroke: None,
+            opacity: 1.0,
+            effect: None,
+        }
+    }
+
+    fn text(t: &str, x: f64, y: f64) -> Item {
+        Item::Text(TextItem {
+            lines: vec![TextLine {
+                x,
+                y,
+                runs: vec![TextRunSpec {
+                    text: t.into(),
+                    family: None,
+                    weight: 400,
+                    size: 32.0,
+                    fill: [0, 0, 0],
+                    letter_spacing: 0.0,
+                }],
+            }],
+            anchor: TextAnchor::Start,
+            on_path: None,
+        })
+    }
+
+    fn layer(id: &str, items: Vec<Item>) -> Layer {
+        Layer {
+            id: id.into(),
+            items,
+        }
+    }
+
+    fn bg_layer() -> Layer {
+        layer(
+            "bg",
+            vec![raster(rectf(0.0, 0.0, 960.0, 540.0), [250, 250, 250, 255])],
+        )
+    }
+
+    fn build(scene: &Scene) -> (n2p_ooxml::Deck, crate::BuildReport) {
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            ..Default::default()
+        };
+        let image = RgbImage::filled(192, 108, [250, 250, 250]);
+        let options = BuildOptions {
+            extract_objects: true,
+            ..Default::default()
+        };
+        build_deck(
+            &[PageInput {
+                layout: &layout,
+                image: &image,
+                scene: Some(scene),
+            }],
+            &options,
+        )
+        .unwrap()
+    }
+
+    fn top_names(doc: &Document) -> Vec<String> {
+        let tree = doc
+            .root
+            .path(&["p:sld", "p:cSld", "p:spTree"])
+            .expect("spTree");
+        tree.children
+            .iter()
+            .filter_map(|n| match n {
+                Node::Element(e) if e.name != "p:nvGrpSpPr" && e.name != "p:grpSpPr" => e
+                    .children
+                    .iter()
+                    .find_map(|c| match c {
+                        Node::Element(nv) if nv.name.starts_with("p:nv") => nv.child_el("p:cNvPr"),
+                        _ => None,
+                    })
+                    .and_then(|c| c.attrs.iter().find(|(k, _)| k == "name"))
+                    .map(|(_, v)| v.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scene_page_emits_background_object_shape_and_text_in_order() {
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![
+                bg_layer(),
+                layer(
+                    "obj",
+                    vec![raster(rectf(100.0, 100.0, 200.0, 100.0), [200, 0, 0, 255])],
+                ),
+                layer(
+                    "card",
+                    vec![Item::Shape(rect_shape(
+                        rectf(400.0, 100.0, 200.0, 100.0),
+                        0.0,
+                    ))],
+                ),
+                layer("title", vec![text("標題", 100.0, 400.0)]),
+            ],
+        };
+        let (deck, report) = build(&scene);
+        assert_eq!(report.pages[0].source, PageSource::Nb3);
+        assert_eq!(report.pages[0].pictures, 1);
+        assert_eq!(report.pages[0].text_boxes, 1);
+        let doc = deck.slide(0).unwrap();
+        assert!(
+            doc.root.path(&["p:sld", "p:cSld", "p:bg"]).is_some(),
+            "背景應設為投影片背景"
+        );
+        let kinds = n2p_ooxml::slide::shape_kinds(&doc).unwrap();
+        assert_eq!(kinds, ["p:pic", "p:sp", "p:sp"]);
+        assert_eq!(
+            top_names(&doc),
+            ["NB3_obj_pic_1", "NB3_card_shape_1", "NB3_title_text_1"]
+        );
+    }
+
+    #[test]
+    fn xy_scale_independently() {
+        let map = SlideMap::new((0.0, 0.0, 1280.0, 720.0), 1376.0, 768.0);
+        let (x, y) = map.pt(640.0, 360.0);
+        assert!(
+            (x - 688.0).abs() < 1e-9 && (y - 384.0).abs() < 1e-9,
+            "({x},{y})"
+        );
+    }
+
+    #[test]
+    fn quality_failure_falls_back_to_local_build() {
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![layer(
+                "card",
+                vec![Item::Shape(rect_shape(rectf(0.0, 0.0, 960.0, 540.0), 0.0))],
+            )],
+        };
+        let (_, report) = build(&scene);
+        match &report.pages[0].source {
+            PageSource::Nb3Fallback(reason) => assert!(reason.contains("NoBackground"), "{reason}"),
+            other => panic!("應退回本機：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_ascii_layer_ids_are_sanitized() {
+        assert_eq!(sanitize_id("層-1 a"), "_-1_a");
+        assert_eq!(sanitize_id(&"x".repeat(60)).chars().count(), 40);
+        assert_eq!(item_name("層-1 a", "pic", 1), "NB3__-1_a_pic_1");
+    }
+
+    #[test]
+    fn round_rect_adj_is_clamped() {
+        let map = SlideMap::new((0.0, 0.0, 960.0, 540.0), 960.0, 540.0);
+        let big =
+            vector_from_shape(&rect_shape(rectf(0.0, 0.0, 100.0, 50.0), 40.0), "n", &map).unwrap();
+        assert_eq!(
+            big.geom,
+            Geometry::Preset {
+                prst: "roundRect".into(),
+                adj: Some(50000)
+            }
+        );
+        let small =
+            vector_from_shape(&rect_shape(rectf(0.0, 0.0, 100.0, 50.0), 10.0), "n", &map).unwrap();
+        assert_eq!(
+            small.geom,
+            Geometry::Preset {
+                prst: "roundRect".into(),
+                adj: Some(20000)
+            }
+        );
+    }
+
+    #[test]
+    fn line_shape_has_no_fill_and_custom_geometry() {
+        let map = SlideMap::new((0.0, 0.0, 960.0, 540.0), 960.0, 540.0);
+        let shape = Shape {
+            geom: Geom::Line {
+                x1: 10.0,
+                y1: 10.0,
+                x2: 110.0,
+                y2: 10.0,
+            },
+            fill: Paint::None,
+            stroke: Some(n2p_svgscene::Stroke {
+                rgb: [1, 2, 3],
+                alpha: 1.0,
+                width: 2.0,
+            }),
+            opacity: 1.0,
+            effect: None,
+        };
+        let v = vector_from_shape(&shape, "n", &map).unwrap();
+        assert_eq!(v.fill, Fill::None);
+        assert!(matches!(v.geom, Geometry::Custom { .. }));
+        assert!(v.line.is_some());
+    }
+
+    #[test]
+    fn gradient_angle_uses_scaled_axes() {
+        // sx = 2、sy = 1：場景中的 45° 在投影片上變成 atan2(1, 2)。
+        let map = SlideMap::new((0.0, 0.0, 100.0, 100.0), 200.0, 100.0);
+        let mut shape = rect_shape(rectf(0.0, 0.0, 100.0, 100.0), 0.0);
+        shape.fill = Paint::Linear {
+            stops: vec![
+                n2p_svgscene::Stop {
+                    offset: 0.0,
+                    rgb: [0, 0, 0],
+                    alpha: 1.0,
+                },
+                n2p_svgscene::Stop {
+                    offset: 1.0,
+                    rgb: [255, 255, 255],
+                    alpha: 1.0,
+                },
+            ],
+            x1: 0.0,
+            y1: 0.0,
+            x2: 100.0,
+            y2: 100.0,
+        };
+        let v = vector_from_shape(&shape, "n", &map).unwrap();
+        let Fill::Linear { angle_deg, .. } = v.fill else {
+            panic!("應為 Linear")
+        };
+        assert!(
+            (angle_deg - 1.0f64.atan2(2.0).to_degrees()).abs() < 1e-9,
+            "{angle_deg}"
+        );
+    }
+
+    #[test]
+    fn multi_item_layer_becomes_named_group() {
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![
+                bg_layer(),
+                layer(
+                    "grp",
+                    vec![
+                        raster(rectf(100.0, 100.0, 200.0, 100.0), [0, 200, 0, 255]),
+                        Item::Shape(rect_shape(rectf(400.0, 100.0, 200.0, 100.0), 0.0)),
+                    ],
+                ),
+            ],
+        };
+        let (deck, report) = build(&scene);
+        assert_eq!(report.pages[0].source, PageSource::Nb3);
+        let doc = deck.slide(0).unwrap();
+        assert_eq!(n2p_ooxml::slide::shape_kinds(&doc).unwrap(), ["p:grpSp"]);
+        assert_eq!(top_names(&doc), ["NB3_grp"]);
+    }
+}

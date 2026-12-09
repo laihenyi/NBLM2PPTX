@@ -40,23 +40,19 @@ impl PageMap {
     }
 }
 
-/// 把路徑展平成多個封閉多邊形（像素座標）。
-fn flatten(cmds: &[PathCmd], map: &PageMap) -> Vec<Vec<(f64, f64)>> {
-    let mut polys: Vec<Vec<(f64, f64)>> = Vec::new();
+/// 把路徑展平成折線（像素座標），回傳 `(點, 是否以 Close 結束)`。
+fn polylines(cmds: &[PathCmd], map: &PageMap) -> Vec<(Vec<(f64, f64)>, bool)> {
+    let mut out = Vec::new();
     let mut cur: Vec<(f64, f64)> = Vec::new();
     let mut start = (0.0, 0.0);
     let mut last = (0.0, 0.0);
-    let finish = |cur: &mut Vec<(f64, f64)>, polys: &mut Vec<Vec<(f64, f64)>>| {
-        if cur.len() >= 3 {
-            polys.push(std::mem::take(cur));
-        } else {
-            cur.clear();
-        }
-    };
     for c in cmds {
         match *c {
             PathCmd::MoveTo(x, y) => {
-                finish(&mut cur, &mut polys);
+                if cur.len() >= 2 {
+                    out.push((std::mem::take(&mut cur), false));
+                }
+                cur.clear();
                 last = (map.x(x), map.y(y));
                 start = last;
                 cur.push(last);
@@ -84,13 +80,63 @@ fn flatten(cmds: &[PathCmd], map: &PageMap) -> Vec<Vec<(f64, f64)>> {
                 last = p3;
             }
             PathCmd::Close => {
-                finish(&mut cur, &mut polys);
+                if cur.len() >= 2 {
+                    out.push((std::mem::take(&mut cur), true));
+                }
+                cur.clear();
                 last = start;
             }
         }
     }
-    finish(&mut cur, &mut polys);
-    polys
+    if cur.len() >= 2 {
+        out.push((cur, false));
+    }
+    out
+}
+
+/// 線條覆蓋範圍：與折線距離不超過 `width_px / 2` 的像素中心。
+pub(crate) fn stroke_mask(cmds: &[PathCmd], width_px: f64, map: &PageMap, w: u32, h: u32) -> Mask {
+    let mut mask = Mask::new(w, h);
+    let hw = (width_px / 2.0).max(0.5);
+    for (pts, closed) in polylines(cmds, map) {
+        let mut segs: Vec<((f64, f64), (f64, f64))> =
+            pts.windows(2).map(|p| (p[0], p[1])).collect();
+        if closed {
+            segs.push((pts[pts.len() - 1], pts[0]));
+        }
+        for (a, b) in segs {
+            let x0 = (a.0.min(b.0) - hw).floor().max(0.0) as u32;
+            let x1 = ((a.0.max(b.0) + hw).ceil().max(0.0) as u32).min(w);
+            let y0 = (a.1.min(b.1) - hw).floor().max(0.0) as u32;
+            let y1 = ((a.1.max(b.1) + hw).ceil().max(0.0) as u32).min(h);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len2 = dx * dx + dy * dy;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let (cx, cy) = (px as f64 + 0.5, py as f64 + 0.5);
+                    let t = if len2 > 0.0 {
+                        (((cx - a.0) * dx + (cy - a.1) * dy) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let (nx, ny) = (a.0 + t * dx, a.1 + t * dy);
+                    if (cx - nx).powi(2) + (cy - ny).powi(2) <= hw * hw {
+                        mask.set(px, py, true);
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// 把路徑展平成多個封閉多邊形（像素座標）。
+fn flatten(cmds: &[PathCmd], map: &PageMap) -> Vec<Vec<(f64, f64)>> {
+    polylines(cmds, map)
+        .into_iter()
+        .map(|(pts, _)| pts)
+        .filter(|pts| pts.len() >= 3)
+        .collect()
 }
 
 fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -320,6 +366,15 @@ mod tests {
         let placed = place_raster(&r, &map, 32, 32).unwrap();
         assert_eq!(placed.get_pixel(0, 0)[3], 255);
         assert_eq!(placed.get_pixel(4, 4)[3], 0);
+    }
+
+    #[test]
+    fn stroke_mask_covers_open_line_only_near_segment() {
+        let map = PageMap::new((0.0, 0.0, 32.0, 32.0), 32, 32);
+        let cmds = [PathCmd::MoveTo(4.0, 16.0), PathCmd::LineTo(28.0, 16.0)];
+        let m = stroke_mask(&cmds, 4.0, &map, 32, 32);
+        assert!(m.get(16, 16) && m.get(16, 14) && m.get(16, 17));
+        assert!(!m.get(16, 20) && !m.get(16, 10) && !m.get(30, 16));
     }
 
     #[test]

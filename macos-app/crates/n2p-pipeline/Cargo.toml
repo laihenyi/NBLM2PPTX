@@ -20,6 +20,7 @@ n2p-layout = { path = "../n2p-layout" }
 n2p-mineru = { path = "../n2p-mineru" }
 n2p-ooxml = { path = "../n2p-ooxml" }
 n2p-pdf = { path = "../n2p-pdf" }
+n2p-svgscene = { path = "../n2p-svgscene" }
 n2p-vision = { path = "../n2p-vision" }
 
 [dev-dependencies]

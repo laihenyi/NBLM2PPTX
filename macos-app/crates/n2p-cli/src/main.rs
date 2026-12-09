@@ -146,6 +146,10 @@ struct ConvertArgs {
     #[arg(long)]
     extract_objects: bool,
 
+    /// （開發用）NB3 圖層場景目錄：第 N 頁讀 `pN.svg`，需同時開 `--extract-objects`
+    #[arg(long, hide = true)]
+    nb3_svg_dir: Option<PathBuf>,
+
     /// 停用物件 SVG 向量化（改以純透明 PNG 內嵌）
     #[arg(long)]
     no_vectorize: bool,
@@ -377,6 +381,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
             .transpose()?,
         work_dir: args.work_dir.clone(),
         cloud,
+        nb3_svg_dir: args.nb3_svg_dir.clone(),
     };
 
     println!("來源：{}", args.input.display());
@@ -390,6 +395,12 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
     println!("  圖片        {}", report.pictures);
     println!("  去水印頁數  {}", report.watermarks_removed);
     println!("  檔案大小    {} bytes", report.output_bytes);
+    if let Some(nb3) = &report.nb3 {
+        println!("  NB3 頁      {:?}", nb3.nb3_pages);
+        for (page, reason) in &nb3.fallbacks {
+            println!("  退回本機    p{page}：{reason}");
+        }
+    }
     Ok(())
 }
 
