@@ -6,7 +6,7 @@ use std::fmt;
 use n2p_core::BBox;
 use n2p_image::Mask;
 use n2p_layout::LayoutPage;
-use n2p_svgscene::{Item, Scene};
+use n2p_svgscene::{Geom, Item, Paint, Scene, Shape};
 
 use super::text::{block_text, counted_blocks, normalize};
 
@@ -51,13 +51,24 @@ fn char_bag(text: &str) -> HashMap<char, usize> {
     bag
 }
 
+/// 純色背景方塊至少要這麼不透明。
+pub(crate) const MIN_BACKGROUND_ALPHA: f32 = 0.95;
+
+/// 第一個圖層的第一個項目是背景：滿版圖片，或滿版、近乎不透明的純色方塊
+///（濾鏡忽略；NB3 常以帶紙紋濾鏡的 `rect` 當紙張底色）。
 pub(crate) fn background_ok(scene: &Scene) -> bool {
-    let Some(Item::Raster(r)) = scene.layers.first().and_then(|l| l.items.first()) else {
-        return false;
+    let rect = match scene.layers.first().and_then(|l| l.items.first()) {
+        Some(Item::Raster(r)) => &r.rect,
+        Some(Item::Shape(Shape {
+            geom: Geom::Rect { rect, .. },
+            fill: Paint::Solid { alpha, .. },
+            ..
+        })) if *alpha >= MIN_BACKGROUND_ALPHA => rect,
+        _ => return false,
     };
     let (vx, vy, vw, vh) = scene.view_box;
-    let w = (r.rect.right().min(vx + vw) - r.rect.x.max(vx)).max(0.0);
-    let h = (r.rect.bottom().min(vy + vh) - r.rect.y.max(vy)).max(0.0);
+    let w = (rect.right().min(vx + vw) - rect.x.max(vx)).max(0.0);
+    let h = (rect.bottom().min(vy + vh) - rect.y.max(vy)).max(0.0);
     w * h >= MIN_BACKGROUND_COVER * vw * vh
 }
 
@@ -193,31 +204,51 @@ mod tests {
         assert_eq!(check_scene(&s, &l, &[], &[]), Ok(()));
     }
 
-    #[test]
-    fn missing_background_fails() {
+    /// 第一個圖層是 `rect`，蓋住 `(0,0)–(w,h)`，填色為 `fill`。
+    fn rect_background(w: f64, h: f64, fill: Paint) -> Scene {
         let mut s = scene(vec![]);
         s.layers[0].items[0] = Item::Shape(Shape {
             geom: Geom::Rect {
                 rect: RectF {
                     x: 0.0,
                     y: 0.0,
-                    w: 1000.0,
-                    h: 500.0,
+                    w,
+                    h,
                 },
                 rx: 0.0,
             },
-            fill: Paint::Solid {
-                rgb: [255, 255, 255],
-                alpha: 1.0,
-            },
+            fill,
             stroke: None,
             opacity: 1.0,
             effect: None,
         });
-        assert_eq!(
-            check_scene(&s, &layout(vec![]), &[], &[]),
-            Err(QualityFail::NoBackground)
-        );
+        s
+    }
+
+    fn solid(rgb: [u8; 3], alpha: f32) -> Paint {
+        Paint::Solid { rgb, alpha }
+    }
+
+    /// 滿版純色方塊（濾鏡忽略）可當背景（停止點 C 核准：p3 類頁的紙張底色）。
+    #[test]
+    fn full_page_solid_rect_counts_as_background() {
+        let s = rect_background(1000.0, 500.0, solid([245, 242, 235], 1.0));
+        assert_eq!(check_scene(&s, &layout(vec![]), &[], &[]), Ok(()));
+    }
+
+    #[test]
+    fn missing_background_fails() {
+        // 半透明、只蓋一半、或不是純色的方塊都不算。
+        for s in [
+            rect_background(1000.0, 500.0, solid([245, 242, 235], 0.5)),
+            rect_background(500.0, 500.0, solid([245, 242, 235], 1.0)),
+            rect_background(1000.0, 500.0, Paint::None),
+        ] {
+            assert_eq!(
+                check_scene(&s, &layout(vec![]), &[], &[]),
+                Err(QualityFail::NoBackground)
+            );
+        }
 
         // 背景圖只蓋一半也不算。
         let mut half = scene(vec![]);
