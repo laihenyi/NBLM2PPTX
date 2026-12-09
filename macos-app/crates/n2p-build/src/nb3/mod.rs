@@ -871,9 +871,17 @@ fn text_box_from(anchored: &AnchoredText, env: &TextEnv<'_>, font_files: &[Strin
             anchored
                 .lines
                 .iter()
-                .map(|line| RichParagraph {
-                    items: vec![RichItem::Run(TextRun::new(line.clone()))],
-                    ..Default::default()
+                .enumerate()
+                .map(|(i, line)| {
+                    let size = anchored
+                        .line_sizes_pt
+                        .get(i)
+                        .copied()
+                        .unwrap_or(anchored.font_size_pt);
+                    RichParagraph {
+                        items: vec![RichItem::Run(TextRun::new(line.clone()).font_size(size))],
+                        ..Default::default()
+                    }
                 })
                 .collect(),
         );
@@ -1442,5 +1450,38 @@ mod tests {
             [200, 200, 200],
             "遠離物件處取原圖"
         );
+    }
+    #[test]
+    fn text_box_writes_each_line_size() {
+        let anchored = AnchoredText {
+            layer_index: 1,
+            item_index: 0,
+            lines: vec!["大字".into(), "小字".into()],
+            rect: Rect::ltrb(0.0, 0.0, 200.0, 80.0),
+            font_size_pt: 40.0,
+            line_sizes_pt: vec![40.0, 20.0],
+            erase_areas: Vec::new(),
+            rgb: [0, 0, 0],
+            family: None,
+            bold: false,
+            align: n2p_ooxml::Align::Left,
+            letter_spacing_pt: 0.0,
+            rot_deg: 0.0,
+            source: TextSource::Matched,
+        };
+        let tb = text_box_from(&anchored, &test_env(), &[]);
+        let xml = String::from_utf8(
+            n2p_ooxml::xml::to_bytes(&Document {
+                declaration: None,
+                root: tb.build(2),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let sizes: Vec<&str> = xml
+            .match_indices(r#"sz=""#)
+            .map(|(i, _)| &xml[i + 4..i + 8])
+            .collect();
+        assert!(sizes.contains(&"4000") && sizes.contains(&"2000"), "{xml}");
     }
 }

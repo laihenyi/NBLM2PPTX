@@ -34,7 +34,12 @@ pub(crate) struct AnchoredText {
     pub lines: Vec<String>,
     /// 投影片座標（pt）。
     pub rect: Rect,
+    /// 第一行的字級；各行字級見 `line_sizes_pt`。
     pub font_size_pt: f64,
+    /// 每行字級（pt），與 `lines` 一一對應。
+    pub line_sizes_pt: Vec<f64>,
+    /// Vision 沒涵蓋、要依 SVG 幾何擦掉的範圍（投影片 pt，繞中心旋轉的角度）。
+    pub erase_areas: Vec<(Rect, f64)>,
     pub rgb: [u8; 3],
     pub family: Option<String>,
     pub bold: bool,
@@ -99,6 +104,60 @@ struct VisionLine {
     block: usize,
     norm: String,
     rect: Rect,
+    /// 這一行的字級（pt）。
+    size_pt: f64,
+}
+
+/// 區塊內各行的單行估計都在區塊估計的這個比例內時，沿用區塊估計（多行時行距最穩）。
+const LINE_SIZE_TOLERANCE: f64 = 0.15;
+
+/// 每行字級：各行一致時用區塊估計，否則逐行估計（Vision 常把大小標題併成一個區塊）。
+fn vision_line_sizes(block: &n2p_layout::Block, scale: f64) -> Vec<f64> {
+    let block_est = crate::estimate_font_size(block, scale);
+    let singles: Vec<f64> = block
+        .lines
+        .iter()
+        .map(|line| {
+            let Some(bbox) = line.bbox else {
+                return block_est;
+            };
+            let mut one = block.clone();
+            one.bbox = bbox;
+            one.text = line.text();
+            one.lines = vec![line.clone()];
+            crate::estimate_font_size(&one, scale)
+        })
+        .collect();
+    let uniform = singles
+        .iter()
+        .all(|s| (s / block_est - 1.0).abs() <= LINE_SIZE_TOLERANCE);
+    if uniform {
+        vec![block_est; singles.len()]
+    } else {
+        singles
+    }
+}
+
+/// `svg` 超出 `vision` 左右兩側的部分（垂直範圍取 Vision 行）。
+fn horizontal_overhang(svg: &Rect, vision: &Rect) -> Vec<Rect> {
+    let mut out = Vec::new();
+    if svg.left_pt < vision.left_pt {
+        out.push(Rect::ltrb(
+            svg.left_pt,
+            vision.top_pt,
+            vision.left_pt,
+            vision.bottom_pt,
+        ));
+    }
+    if svg.right_pt > vision.right_pt {
+        out.push(Rect::ltrb(
+            vision.right_pt,
+            vision.top_pt,
+            svg.right_pt,
+            vision.bottom_pt,
+        ));
+    }
+    out
 }
 
 fn center(r: &Rect) -> (f64, f64) {
@@ -348,7 +407,8 @@ pub(crate) fn anchor_texts(
     let mut vision_lines: Vec<VisionLine> = Vec::new();
     for &(bi, block) in &blocks {
         let before = vision_lines.len();
-        for line in &block.lines {
+        let sizes = vision_line_sizes(block, layout_scale);
+        for (line, &size_pt) in block.lines.iter().zip(&sizes) {
             let (Some(b), text) = (line.bbox, line.text()) else {
                 continue;
             };
@@ -359,6 +419,7 @@ pub(crate) fn anchor_texts(
                 block: bi,
                 norm: normalize(&text),
                 rect: scale_bbox(b, layout_scale),
+                size_pt,
             });
         }
         if vision_lines.len() == before {
@@ -366,6 +427,7 @@ pub(crate) fn anchor_texts(
                 block: bi,
                 norm: normalize(&block_text(block)),
                 rect: scale_bbox(block.bbox, layout_scale),
+                size_pt: crate::estimate_font_size(block, layout_scale),
             });
         }
     }
@@ -398,15 +460,13 @@ pub(crate) fn anchor_texts(
         }
     }
 
-    // Vision 區塊字級（pt），以及本頁 Vision／SVG 字級比中位數。
+    // 本頁 Vision／SVG 字級比中位數（逐行）。
     let block_size = |bi: usize| crate::estimate_font_size(&layout.blocks[bi], layout_scale);
     let ratios: Vec<f64> = svg_lines
         .iter()
         .zip(&svg_match)
         .filter(|(s, _)| s.rot_deg.is_none())
-        .filter_map(|(s, m)| {
-            m.map(|vi| block_size(vision_lines[vi].block) / s.size_pt.max(f64::EPSILON))
-        })
+        .filter_map(|(s, m)| m.map(|vi| vision_lines[vi].size_pt / s.size_pt.max(f64::EPSILON)))
         .collect();
     let page_ratio = median(ratios).unwrap_or(DEFAULT_SIZE_RATIO);
 
@@ -423,7 +483,7 @@ pub(crate) fn anchor_texts(
             let base = &svg_lines[first_k];
             let svg_size = base.size_pt * page_ratio;
             let vision_size = svg_match[first_k]
-                .map(|vi| block_size(vision_lines[vi].block))
+                .map(|vi| vision_lines[vi].size_pt)
                 .filter(|v| {
                     (PATH_SIZE_TRUST.0 * svg_size..=PATH_SIZE_TRUST.1 * svg_size).contains(v)
                 });
@@ -440,6 +500,13 @@ pub(crate) fn anchor_texts(
                     .collect(),
                 rect: scale_about_center(base.rect, font_size_pt / base.size_pt.max(f64::EPSILON)),
                 font_size_pt,
+                line_sizes_pt: vec![font_size_pt],
+                // Vision 讀到時由 Vision 的去字遮罩擦；讀不到才依路徑上的外框擦。
+                erase_areas: if vision_size.is_some() {
+                    Vec::new()
+                } else {
+                    vec![(base.rect, rot)]
+                },
                 rgb: run.map_or([0, 0, 0], |r| r.fill),
                 family: run.and_then(|r| r.family.clone()),
                 bold: run.is_some_and(|r| r.weight >= 600),
@@ -455,26 +522,40 @@ pub(crate) fn anchor_texts(
             continue;
         }
         let mut rect: Option<Rect> = None;
-        let mut matched_sizes = Vec::new();
+        let mut line_sizes_pt = Vec::with_capacity(mine.len());
+        let mut erase_areas = Vec::new();
+        let mut any_matched = false;
         for &k in &mine {
+            let svg = &svg_lines[k];
             let r = match svg_match[k] {
                 Some(vi) => {
-                    matched_sizes.push(block_size(vision_lines[vi].block));
-                    vision_lines[vi].rect
+                    any_matched = true;
+                    let v = &vision_lines[vi];
+                    line_sizes_pt.push(v.size_pt);
+                    erase_areas.extend(
+                        horizontal_overhang(&svg.rect, &v.rect)
+                            .into_iter()
+                            .map(|r| (r, 0.0)),
+                    );
+                    v.rect
                 }
-                None => svg_lines[k].rect,
+                None => {
+                    line_sizes_pt.push(svg.size_pt * page_ratio);
+                    erase_areas.push((svg.rect, 0.0));
+                    svg.rect
+                }
             };
             rect = Some(match rect {
                 Some(acc) => union(acc, &r),
                 None => r,
             });
         }
-        let source = if matched_sizes.is_empty() {
-            TextSource::SvgOnly
-        } else {
+        let source = if any_matched {
             TextSource::Matched
+        } else {
+            TextSource::SvgOnly
         };
-        let font_size_pt = median(matched_sizes).unwrap_or(svg_lines[first_k].size_pt * page_ratio);
+        let font_size_pt = line_sizes_pt[0];
         let run = t.lines.iter().flat_map(|l| l.runs.first()).next();
         out.push(AnchoredText {
             layer_index: li,
@@ -487,6 +568,8 @@ pub(crate) fn anchor_texts(
                 .collect(),
             rect: rect.unwrap_or(svg_lines[first_k].rect),
             font_size_pt,
+            line_sizes_pt,
+            erase_areas,
             rgb: run.map_or([0, 0, 0], |r| r.fill),
             family: run.and_then(|r| r.family.clone()),
             bold: run.is_some_and(|r| r.weight >= 600),
@@ -516,6 +599,8 @@ pub(crate) fn anchor_texts(
             lines: block_text(block).lines().map(str::to_owned).collect(),
             rect: scale_bbox(block.bbox, layout_scale),
             font_size_pt: block_size(bi),
+            line_sizes_pt: vec![block_size(bi); block_text(block).lines().count()],
+            erase_areas: Vec::new(),
             rgb: [0, 0, 0],
             family: None,
             bold: false,
@@ -807,6 +892,104 @@ pub(crate) mod tests {
         assert_eq!(
             vision_only[0].item_index, 1,
             "VisionOnly 的 item_index 是區塊索引"
+        );
+    }
+    /// 一個 Vision 區塊含多行，每行各有外框。
+    fn multi_line_block(lines: &[(&str, i64, i64, i64, i64)]) -> Block {
+        let l = lines.iter().map(|x| x.1).min().unwrap();
+        let t = lines.iter().map(|x| x.2).min().unwrap();
+        let r = lines.iter().map(|x| x.3).max().unwrap();
+        let b = lines.iter().map(|x| x.4).max().unwrap();
+        let mut block = Block::new(BlockKind::Text, BBox::new(l, t, r, b));
+        block.text = lines.iter().map(|x| x.0).collect::<Vec<_>>().join("\n");
+        block.lines = lines
+            .iter()
+            .map(|&(text, l, t, r, b)| n2p_layout::Line {
+                spans: vec![n2p_layout::Span {
+                    text: Some(text.into()),
+                    ..Default::default()
+                }],
+                bbox: Some(BBox::new(l, t, r, b)),
+                ..Default::default()
+            })
+            .collect();
+        block
+    }
+
+    #[test]
+    fn lines_of_different_sizes_in_one_vision_block_keep_their_own_sizes() {
+        // Vision 把大標題與小副標題併成一個區塊；字級要逐行估，不能共用區塊的估計。
+        let s = scene(vec![
+            text_item("大標題文字", 100.0, 100.0, 60.0),
+            text_item("小副標題文字說明", 100.0, 190.0, 24.0),
+        ]);
+        let l = layout(vec![multi_line_block(&[
+            ("大標題文字", 100, 49, 400, 109),
+            ("小副標題文字說明", 100, 170, 292, 194),
+        ])]);
+        let out = anchor_texts(&s, &l, 1.0, 1.0, 1.0);
+        assert_eq!(out.len(), 2, "{out:#?}");
+        let (big, small) = (out[0].line_sizes_pt[0], out[1].line_sizes_pt[0]);
+        assert!(big > 2.0 * small, "大 {big}、小 {small}");
+        assert!(approx(out[0].font_size_pt, big));
+    }
+
+    #[test]
+    fn uniform_lines_keep_the_block_estimate() {
+        let s = scene(vec![
+            text_item("甲乙丙丁", 100.0, 100.0, 40.0),
+            text_item("戊己庚辛", 100.0, 150.0, 40.0),
+        ]);
+        let b = multi_line_block(&[
+            ("甲乙丙丁", 100, 66, 260, 106),
+            ("戊己庚辛", 100, 116, 260, 156),
+        ]);
+        let expected = crate::estimate_font_size(&b, 1.0);
+        let out = anchor_texts(&s, &layout(vec![b]), 1.0, 1.0, 1.0);
+        assert!(approx(out[0].line_sizes_pt[0], expected), "{out:#?}");
+        assert!(approx(out[1].line_sizes_pt[0], expected), "{out:#?}");
+    }
+
+    #[test]
+    fn matched_line_erase_covers_the_svg_overhang() {
+        // Vision 只讀到前四個字，SVG 行還有一段破折號；那段也要擦掉。
+        let s = scene(vec![text_item("標題文字——", 100.0, 100.0, 40.0)]);
+        let l = layout(vec![block("標題文字", 100, 66, 260, 106)]);
+        let out = anchor_texts(&s, &l, 1.0, 1.0, 1.0);
+        assert_eq!(out[0].source, TextSource::Matched);
+        let svg_right = 100.0 + fontsize::full_width_units("標題文字——") * 40.0;
+        assert_eq!(out[0].erase_areas.len(), 1, "{:?}", out[0].erase_areas);
+        let (r, rot) = out[0].erase_areas[0];
+        assert!(rot.abs() < 1e-9);
+        assert!(
+            approx(r.left_pt, 260.0) && approx(r.right_pt, svg_right),
+            "{r:?} vs svg_right {svg_right}"
+        );
+        assert!(
+            approx(r.top_pt, 66.0) && approx(r.bottom_pt, 106.0),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn svg_only_text_is_erased_by_its_geometry() {
+        let out = anchor_texts(
+            &scene(vec![text_item("孤單", 100.0, 100.0, 20.0)]),
+            &layout(vec![]),
+            1.0,
+            1.0,
+            1.0,
+        );
+        assert_eq!(out[0].source, TextSource::SvgOnly);
+        let svg_rect = Rect::ltrb(100.0, 83.0, 140.0, 103.0);
+        assert_eq!(out[0].erase_areas.len(), 1);
+        let (r, _) = out[0].erase_areas[0];
+        assert!(
+            approx(r.left_pt, svg_rect.left_pt)
+                && approx(r.right_pt, svg_rect.right_pt)
+                && approx(r.top_pt, svg_rect.top_pt)
+                && approx(r.bottom_pt, svg_rect.bottom_pt),
+            "{r:?}"
         );
     }
 }
