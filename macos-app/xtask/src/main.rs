@@ -12,6 +12,7 @@
 
 mod compare;
 mod manifest;
+mod nb3_eval;
 mod powerpoint;
 mod soffice;
 
@@ -37,6 +38,8 @@ enum Command {
     Compat(CompatArgs),
     /// 用 LibreOffice 做像素級的視覺回歸
     VisualDiff(VisualDiffArgs),
+    /// NB3 圖層模式去留判定指標（像素差、文字 F1、字級誤差、物件數）
+    Nb3Eval(nb3_eval::Nb3EvalArgs),
 }
 
 #[derive(Debug, Args)]
@@ -107,6 +110,7 @@ fn run(cli: Cli) -> Result<usize> {
         Command::Doctor => doctor(),
         Command::Compat(args) => compat(args),
         Command::VisualDiff(args) => visual_diff(args),
+        Command::Nb3Eval(args) => nb3_eval::run(args),
     }
 }
 

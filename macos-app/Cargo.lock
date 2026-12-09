@@ -5472,11 +5472,15 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap 4.6.7",
+ "image 0.25.9",
  "n2p-core",
+ "n2p-ooxml",
  "n2p-pdf",
  "n2p-pipeline",
+ "n2p-vision",
  "serde",
  "serde_json",
+ "strsim 0.11.1",
 ]
 
 [[package]]
