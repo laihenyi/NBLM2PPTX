@@ -76,7 +76,8 @@ const CONSENT_LINES: [&str; 6] = [
      依你與 Google 之間的條款處理。",
     "開發者不會收到這些資料；本 App 沒有自己的伺服器。",
     "費用由你的 Google 帳號支付。逾時重試可能產生額外費用。",
-    "頁面影像與回傳的圖層會在本機暫存最多 7 天；可在「進階設定」按「清除雲端快取」立即刪除。",
+    "頁面影像與回傳的圖層暫存在本機；超過 7 天的項目會在下次開啟 App 時自動刪除，\
+     也可在「進階設定」按「清除雲端快取」立即刪除。",
     "撤回：取消勾選即停止傳送；「刪除金鑰」會從本機移除金鑰。",
 ];
 
@@ -1205,4 +1206,22 @@ fn install_cjk_font(ctx: &egui::Context) {
         .or_default()
         .push("cjk".into());
     ctx.set_fonts(fonts);
+}
+
+#[cfg(all(test, feature = "cloud"))]
+mod tests {
+    use super::*;
+
+    /// 同意畫面與隱私權政策（中英文）對快取保留的說法一致：過期項目在下次開啟 App 時刪除。
+    #[test]
+    fn consent_and_privacy_policy_agree_on_cache_retention() {
+        let phrase = "超過 7 天的項目會在下次開啟 App 時自動刪除";
+        let privacy = include_str!("../../../../PRIVACY.md");
+        assert!(CONSENT_LINES.iter().any(|l| l.contains(phrase)));
+        assert!(privacy.contains(phrase));
+        assert!(privacy.contains("deleted automatically the next time you open the app"));
+        // 舊說法（App 不開就不會刪，「最多」不成立）
+        assert!(!CONSENT_LINES.iter().any(|l| l.contains("最多 7 天")));
+        assert!(!privacy.contains("最多 7 天") && !privacy.contains("at most 7 days"));
+    }
 }

@@ -302,6 +302,33 @@ fn classify(exit_ok: bool, exit_code: Option<i32>, http_status: u16) -> CurlOutc
 }
 
 /// NB3 請求的 curl 參數。設定（含金鑰）一律經 stdin 傳入（`--config -`）。
+/// 舊的語意精修／生成式修補（僅 CLI）的 curl 參數：金鑰在 `cfg_path` 設定檔裡。
+fn legacy_curl_args(cfg_path: &Path, req: &Path, resp: &Path, url: &str) -> Vec<OsString> {
+    let mut data = OsString::from("@");
+    data.push(req);
+    vec![
+        // 第一個參數：不讀使用者的 ~/.curlrc（trace／verbose 會把金鑰標頭寫進檔案）
+        "-q".into(),
+        "--silent".into(),
+        "--show-error".into(),
+        "--connect-timeout".into(),
+        CONNECT_TIMEOUT_SECS.into(),
+        "--max-time".into(),
+        MAX_TIME_SECS.into(),
+        "--config".into(),
+        cfg_path.into(),
+        "-X".into(),
+        "POST".into(),
+        "--data-binary".into(),
+        data,
+        "-o".into(),
+        resp.into(),
+        "-w".into(),
+        "%{http_code}".into(),
+        url.into(),
+    ]
+}
+
 fn curl_args(
     policy: &crate::layers::RequestPolicy,
     req: &Path,
@@ -311,6 +338,8 @@ fn curl_args(
     let mut data = OsString::from("@");
     data.push(req);
     vec![
+        // 第一個參數：不讀使用者的 ~/.curlrc（trace／verbose 會把金鑰標頭寫進檔案）
+        "-q".into(),
         "--silent".into(),
         "--show-error".into(),
         "--connect-timeout".into(),
@@ -361,22 +390,7 @@ fn execute_once(
     api_key: &str,
 ) -> Result<Value> {
     let mut cmd = curl_command();
-    cmd.args([
-        "--silent",
-        "--show-error",
-        "--connect-timeout",
-        CONNECT_TIMEOUT_SECS,
-        "--max-time",
-        MAX_TIME_SECS,
-        "--config",
-    ])
-    .arg(cfg_path)
-    .args(["-X", "POST", "--data-binary"])
-    .arg(format!("@{}", req_path.display()))
-    .arg("-o")
-    .arg(resp_path)
-    .args(["-w", "%{http_code}"])
-    .arg(url);
+    cmd.args(legacy_curl_args(cfg_path, req_path, resp_path, url));
 
     let output = cmd
         .output()
@@ -486,6 +500,30 @@ mod tests {
         assert_eq!(classify(true, Some(0), 429), CurlOutcome::HttpError);
         assert_eq!(classify(false, Some(7), 0), CurlOutcome::CurlFailed);
         assert_eq!(classify(false, Some(56), 200), CurlOutcome::CurlFailed);
+    }
+
+    /// 不讀使用者的 `~/.curlrc`：裡面的 trace／verbose 會把金鑰標頭寫進檔案。
+    /// `-q` 必須是第一個參數才有效。
+    #[test]
+    fn curl_ignores_the_users_curlrc() {
+        let policy = crate::layers::RequestPolicy {
+            connect_timeout_secs: 20,
+            max_time_secs: 600,
+        };
+        let nb3 = curl_args(
+            &policy,
+            Path::new("/tmp/req"),
+            Path::new("/tmp/resp"),
+            "https://example.invalid/m:generateContent",
+        );
+        assert_eq!(nb3[0], "-q");
+        let legacy = legacy_curl_args(
+            Path::new("/tmp/cfg"),
+            Path::new("/tmp/req"),
+            Path::new("/tmp/resp"),
+            "https://example.invalid/m:generateContent",
+        );
+        assert_eq!(legacy[0], "-q");
     }
 
     #[test]
