@@ -25,7 +25,7 @@ use n2p_svgscene::{Clip, Geom, Item, Paint, PathCmd, Scene, Shape};
 use crate::{
     BackgroundResolution, BuildOptions, CustomInpaintHook, EraseRegion, Error, PageInput,
     PageReport, PageSource, Result, TextEnv, TextMode, build_page, build_text_box_and_erase,
-    elements, prepare_background, resize_to,
+    elements, fonts, prepare_background, resize_to,
 };
 use composite::LayerCompositor;
 use quality::QualityFail;
@@ -103,6 +103,8 @@ impl fmt::Display for Nb3Fallback {
 struct ScenePlan {
     /// 合成後的背景，與原圖同尺寸。
     background: RgbImage,
+    /// 整張投影片（pt），背景圖片的位置。
+    slide_rect: Rect,
     layers: Vec<PlannedLayer>,
     /// 只有 Vision 看到的文字（放在最上層）與其擦除範圍。
     vision_texts: Vec<TextBox>,
@@ -281,6 +283,7 @@ fn plan_scene_page(
     drop(object_alpha);
 
     // ── 4. 原圖像素合成，由上而下 ──────────────────────────────────────────
+    let font_files = fonts::installed_files();
     let mut compositor = LayerCompositor::new(image, &text_mask);
     let mut planned: HashMap<(usize, usize), PlannedItem> = HashMap::new();
     let order: Vec<(usize, usize)> = scene
@@ -322,7 +325,10 @@ fn plan_scene_page(
             }
             Item::Text(_) => {
                 if let Some(anchored) = svg_texts.get(&(li, ii)) {
-                    planned.insert((li, ii), PlannedItem::Text(text_box_from(anchored, env)));
+                    planned.insert(
+                        (li, ii),
+                        PlannedItem::Text(text_box_from(anchored, env, &font_files)),
+                    );
                 }
             }
         }
@@ -370,6 +376,7 @@ fn plan_scene_page(
 
     Ok(ScenePlan {
         background,
+        slide_rect: Rect::ltrb(0.0, 0.0, env.slide_width_pt, env.slide_height_pt),
         layers,
         vision_texts,
         vision_erases,
@@ -392,7 +399,7 @@ fn emit_scene_page(
         ..Default::default()
     };
 
-    // 背景：比照本機流程的解析度與 JPEG 條件；只有 Vision 看到的文字另外擦掉。
+    // 背景：置底圖片（規格 §6.4）。解析度與 JPEG 條件比照本機流程；只有 Vision 看到的文字另外擦掉。
     let (bg_bytes, bg_ext) =
         if plan.vision_erases.is_empty() || options.text_mode != TextMode::Erase {
             encode_background(&plan.background, input.layout.size_pt, options)?
@@ -410,7 +417,7 @@ fn emit_scene_page(
                 prepare_background(&bg_input, &no_objects, &plan.vision_erases, custom_inpaint)?;
             (bytes, ext)
         };
-    deck.set_background_picture(index, bg_bytes, bg_ext)
+    deck.insert_picture_at_bottom(index, bg_bytes, bg_ext, plan.slide_rect, "NB3_background")
         .map_err(Error::Ooxml)?;
 
     for layer in plan.layers {
@@ -744,10 +751,15 @@ fn fill_from(paint: &Paint, rect: Rect, map: &SlideMap) -> Fill {
 
 /// SVG 文字（已用 Vision 校正位置與字級）→ 文字框，每行一個段落。
 ///
-/// `a:latin` 用 SVG 指定的字型；`a:ea` 用簡報挑好的東亞字型（SVG 的字型多半是網頁字型，
-/// 不一定有中日韓字形）。沒有東亞字型時才沿用 SVG 字型。
-fn text_box_from(anchored: &AnchoredText, env: &TextEnv<'_>) -> TextBox {
-    let latin = anchored.family.as_deref().unwrap_or(env.latin_font);
+/// SVG 指定的字型有安裝才用（`font_files` 是 [`fonts::installed_files`] 的結果）；沒安裝的字型名稱
+/// 會讓 PowerPoint 靜默落到主題字型，因此改用簡報挑好的字型。`a:ea` 優先用簡報挑好的東亞字型：
+/// SVG 字型多半是網頁字型，不一定有中日韓字形。
+fn text_box_from(anchored: &AnchoredText, env: &TextEnv<'_>, font_files: &[String]) -> TextBox {
+    let svg_family = anchored
+        .family
+        .as_deref()
+        .filter(|f| fonts::family_installed(font_files, f));
+    let latin = svg_family.unwrap_or(env.latin_font);
     let mut text_box = TextBox::new(String::new(), anchored.lines.join("\n"), anchored.rect)
         .font(latin, anchored.font_size_pt)
         .color(anchored.rgb)
@@ -765,7 +777,7 @@ fn text_box_from(anchored: &AnchoredText, env: &TextEnv<'_>) -> TextBox {
                 .collect(),
         );
     text_box.anchor = Anchor::Top;
-    if let Some(ea) = env.east_asian_font.or(anchored.family.as_deref()) {
+    if let Some(ea) = env.east_asian_font.or(svg_family) {
         text_box = text_box.east_asian_font(ea);
     }
     if env.text_autofit {
@@ -861,14 +873,23 @@ mod tests {
             size_pt: (960.0, 540.0),
             ..Default::default()
         };
-        let image = RgbImage::filled(192, 108, [250, 250, 250]);
+        build_with(scene, &layout, 192, 108)
+    }
+
+    fn build_with(
+        scene: &Scene,
+        layout: &LayoutPage,
+        w: u32,
+        h: u32,
+    ) -> (n2p_ooxml::Deck, crate::BuildReport) {
+        let image = RgbImage::filled(w, h, [250, 250, 250]);
         let options = BuildOptions {
             extract_objects: true,
             ..Default::default()
         };
         build_deck(
             &[PageInput {
-                layout: &layout,
+                layout,
                 image: &image,
                 scene: Some(scene),
             }],
@@ -925,14 +946,19 @@ mod tests {
         assert_eq!(report.pages[0].text_boxes, 1);
         let doc = deck.slide(0).unwrap();
         assert!(
-            doc.root.path(&["p:sld", "p:cSld", "p:bg"]).is_some(),
-            "背景應設為投影片背景"
+            doc.root.path(&["p:sld", "p:cSld", "p:bg"]).is_none(),
+            "背景是置底圖片（規格 §6.4），不是投影片背景"
         );
         let kinds = n2p_ooxml::slide::shape_kinds(&doc).unwrap();
-        assert_eq!(kinds, ["p:pic", "p:sp", "p:sp"]);
+        assert_eq!(kinds, ["p:pic", "p:pic", "p:sp", "p:sp"]);
         assert_eq!(
             top_names(&doc),
-            ["NB3_obj_pic_1", "NB3_card_shape_1", "NB3_title_text_1"]
+            [
+                "NB3_background",
+                "NB3_obj_pic_1",
+                "NB3_card_shape_1",
+                "NB3_title_text_1"
+            ]
         );
     }
 
@@ -1068,7 +1094,61 @@ mod tests {
         let (deck, report) = build(&scene);
         assert_eq!(report.pages[0].source, PageSource::Nb3);
         let doc = deck.slide(0).unwrap();
-        assert_eq!(n2p_ooxml::slide::shape_kinds(&doc).unwrap(), ["p:grpSp"]);
-        assert_eq!(top_names(&doc), ["NB3_grp"]);
+        assert_eq!(
+            n2p_ooxml::slide::shape_kinds(&doc).unwrap(),
+            ["p:pic", "p:grpSp"]
+        );
+        assert_eq!(top_names(&doc), ["NB3_background", "NB3_grp"]);
+    }
+    const TITLE: &str = "這是一段很長的標題文字內容用來配對";
+
+    /// SVG 只有標題；Vision 另外看到 (100,400)–(164,432) 的「附註」。
+    fn vision_only_page(extra: Option<Layer>) -> (Scene, LayoutPage) {
+        let mut layers = vec![bg_layer(), layer("title", vec![text(TITLE, 100.0, 100.0)])];
+        layers.extend(extra);
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers,
+        };
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            blocks: vec![
+                crate::nb3::text::tests::block(TITLE, 100, 72, 644, 108),
+                crate::nb3::text::tests::block("附註", 100, 400, 164, 432),
+            ],
+            ..Default::default()
+        };
+        (scene, layout)
+    }
+
+    #[test]
+    fn vision_only_text_is_added_on_top() {
+        let (scene, layout) = vision_only_page(None);
+        let (deck, report) = build_with(&scene, &layout, 960, 540);
+        assert_eq!(report.pages[0].source, PageSource::Nb3);
+        assert_eq!(report.pages[0].text_boxes, 2);
+        let doc = deck.slide(0).unwrap();
+        let names = top_names(&doc);
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("NB3_vision_text_1"),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn vision_only_text_on_an_object_falls_back_as_baked() {
+        let card = layer(
+            "card",
+            vec![raster(rectf(80.0, 380.0, 140.0, 80.0), [30, 60, 90, 255])],
+        );
+        let (scene, layout) = vision_only_page(Some(card));
+        let (_, report) = build_with(&scene, &layout, 960, 540);
+        match &report.pages[0].source {
+            PageSource::Nb3Fallback(reason) => {
+                assert!(reason.contains("TextBakedIntoObject"), "{reason}")
+            }
+            other => panic!("應退回本機：{other:?}"),
+        }
     }
 }
