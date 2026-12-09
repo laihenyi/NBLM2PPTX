@@ -35,6 +35,15 @@
   - M6 沙盒實測（curl、鑰匙圈、同意紀錄、快取）；
   - 審查用示範影片。
 - **E**（收尾）：本機打包與檢查完成後停下。推送、合併、公證、上傳、送審、發布，都由使用者決定與執行。
+- **全分支審查的時間點**：在 Task 9 之後、停止點 D 之前（不是執行技能預設的「最後一個 Task 之後」）。原因：停止點 D 的付費實測與示範影片，必須驗證審查修正後的版本。
+
+**本計畫替使用者做的決定（審閱時請核對）：**
+- `--cloud-layers` 不再接受 `--gemini-key`；語意精修與局部去字仍接受，但會印警告（Task 4）。
+- 取消勾選雲端模式就刪除同意紀錄；下次勾選重新詢問（Task 7）。
+- 某頁發生無法繼續的錯誤（例如金鑰無效）時，其他頁進行中的請求不終止，讓它們做完並寫入快取；只有使用者按取消才終止（Task 2）。
+- 結果報告與發行說明只寫「標準模式對分格漫畫拆得較粗」，不寫「改用精細模式」。原因：精細模式從沒在分格漫畫頁實測過，快取中的精細 p8 物件數反而比標準少（12 對 22）。
+- 計畫一延後的小問題 #11、#12a、#12b、#13a、#13c、#14、#16 不在本計畫範圍；#15（除錯環境變數會印出投影片文字）已由 App Store 版啟動時清除 `N2P_*` 處理。
+- 版本號提升（Task 11）沒有獨立的停止點；它是本機提交，可以還原。
 
 ## Global Constraints
 
@@ -100,7 +109,8 @@
    - 測試在 Task 5、Task 6。
 5. **SVG 暫存資料夾**：
    - 權限是 0o700，裡面的檔案是 0o600；
-   - 被丟棄（drop）時整個資料夾刪除。
+   - 被丟棄（drop）時整個資料夾刪除；
+   - App 被強制結束而殘留的資料夾，會被 7 天清理與「清除雲端快取」刪除，同意畫面「最多 7 天」的承諾才成立。
    - 測試在 Task 3。
 
 ---
@@ -215,12 +225,14 @@
 - Consumes：Task 1 的 `Transport::post_cancellable`。
 - Produces：
   - 新的進度事件 `Progress::Heartbeat`，文件註解：「等待雲端回應期間每 250 ms 一次；回呼回傳 `false` 即取消，進行中的請求會被終止。」
-  - `Stoppable::post` 先檢查自己的 `stop`，再呼叫 `self.inner.post_cancellable(model, api_key, body, policy, self.stop)`。
+  - `Stoppable` 改為帶兩個旗標：`stop`（不再送出新請求）與 `kill`（終止進行中的請求）。`post` 在 `stop` 已設下時回傳 `Err(TransportError::Cancelled)`，否則呼叫 `self.inner.post_cancellable(model, api_key, body, policy, self.kill)`。
 
 **規則：**
 - `fetch_scenes` 的主迴圈改用 `rx.recv_timeout(HEARTBEAT)`，`HEARTBEAT = 250 ms`：
-  - 逾時：呼叫 `progress(Progress::Heartbeat)`。回傳 `false` 時，照現有取消的做法處理：`cancelled = true`、`stop.store(true)`。
+  - 逾時：呼叫 `progress(Progress::Heartbeat)`。
   - `Disconnected`：結束迴圈。
+- 任何進度回呼（含心跳）回傳 `false`：設 `cancelled = true`，並同時設下 `stop` 與 `kill`。
+- 某頁發生無法繼續的錯誤（`PageResult::Fatal`）：只設 `stop`，不設 `kill`。其他頁進行中的請求可能已經計費，讓它們做完並寫入快取，重跑時就不必重送。
 - CLI 不變；它只印 `Layers` 事件。
 - GUI `worker.rs`：心跳不轉送成 `Event::Progress`，只用來回報是否取消。
 - `model.rs` 的 `progress_fraction` 加一個 `Progress::Heartbeat` 分支，回傳 `(0.0, String::new())`，並註明「worker 不轉送」。Task 8 會改用 `JobProgress` 取代整個函式。
@@ -234,6 +246,9 @@
   #[test] fn heartbeats_are_sent_while_waiting()
   // 600 ms 後才回傳成功的替身（沿用本檔測試現有的成功回應）；progress 一律回傳 true
   // 至少收到 1 次 Progress::Heartbeat；結果為 Ok
+  #[test] fn fatal_error_lets_in_flight_requests_finish()
+  // 第 1 頁立即回傳 HTTP 401（Fatal）；第 2 頁 300 ms 後回傳成功（沿用本檔現有的成功回應）
+  // 結果為 Err(Error::Config(_))；第 2 頁的請求沒有被終止；快取資料夾中有第 2 頁的回應
   ```
 - [ ] **Step 2：** 執行 `cargo test -p n2p-pipeline`。預期：編譯失敗（`Progress::Heartbeat` 尚未定義）。
 - [ ] **Step 3：** 依上面的規則實作。
@@ -250,7 +265,7 @@
 
 **Files:**
 - Create `crates/n2p-pipeline/src/spill.rs`
-- Modify `crates/n2p-build/src/lib.rs`（含建立 `PageInput` 的測試）、`crates/n2p-pipeline/src/lib.rs`、`crates/n2p-pipeline/src/cloud_layers.rs`
+- Modify `crates/n2p-build/src/lib.rs`（含建立 `PageInput` 的測試）、`crates/n2p-pipeline/src/lib.rs`、`crates/n2p-pipeline/src/cloud_layers.rs`、`crates/n2p-cloud/src/layers.rs`
 
 **Interfaces（Produces）：**
 - n2p-build：
@@ -264,7 +279,7 @@
   ```
 - n2p-pipeline 的 `spill.rs`：
   - `pub(crate) struct SpillDir`
-    - `create() -> std::io::Result<Self>`：在 `std::env::temp_dir()` 下建立 `n2p-nb3-{pid}-{nanos}`，Unix 權限 0o700。
+    - `create_in(base: &Path) -> std::io::Result<Self>`：在 `base` 下建立 `n2p-nb3-{pid}-{nanos}`（`base` 不存在時先建立），Unix 權限 0o700。
     - `write(&self, index: usize, svg: &str) -> std::io::Result<SvgFile>`：寫入 `p{index}.svg`，Unix 權限 0o600。
     - `Drop`：遞迴刪除整個資料夾，忽略錯誤。
   - `pub(crate) struct SvgFile { path: PathBuf }`，實作 `SceneSource`：讀檔後呼叫 `crate::parse_scene`；讀檔失敗回傳 `"read: {e}"`。
@@ -278,7 +293,8 @@
 - 組頁迴圈：`input.scene` 有值時先 `load()`。
   - `Ok(scene)`：走 `nb3::build_scene_page`。
   - `Err(reason)`：走本機 `build_page`，並把該頁的 `source` 設為 `PageSource::Nb3Fallback(reason)`。
-- `SpillDir` 在 `convert_with_transport` 裡、`cloud_layers` 有值時建立，存活到組頁結束。失敗與取消時靠 `Drop` 清除。
+- `SpillDir` 在 `convert_with_transport` 裡、`cloud_layers` 有值時建立，位置是 `layers.config.cache_dir.join("spill")`，存活到組頁結束。失敗與取消時靠 `Drop` 清除。
+- n2p-cloud 的 `Cache::purge_older_than` 另外刪除 `cache_dir/spill/` 底下修改時間早於期限的資料夾，每刪一個資料夾計 1。這樣 App 被強制結束而殘留的暫存，也會被 7 天清理與「清除雲端快取」刪除。
 
 - [ ] **Step 1：寫失敗測試**
 
@@ -298,7 +314,14 @@
   #[test] fn spill_dir_is_private_and_removed_on_drop()
   // Unix：資料夾 0o700、檔案 0o600；drop 後資料夾不存在
   ```
-- [ ] **Step 2：** 執行 `cargo test -p n2p-build -p n2p-pipeline`。預期：編譯失敗（`SceneSource`、`SpillDir` 尚未定義）。
+
+  n2p-cloud：
+  ```rust
+  #[test] fn purge_also_removes_stale_spill_folders()
+  // 建立 cache_dir/spill/n2p-nb3-x/p0.svg
+  // purge_older_than(1 小時) → 資料夾保留；purge_older_than(Duration::ZERO) → 回傳值含這 1 個、資料夾不存在
+  ```
+- [ ] **Step 2：** 執行 `cargo test -p n2p-build -p n2p-pipeline -p n2p-cloud`。預期：編譯失敗（`SceneSource`、`SpillDir` 尚未定義），且 `purge_also_removes_stale_spill_folders` FAIL。
 - [ ] **Step 3：** 依上面的規則實作。
 - [ ] **Step 4：** 執行 `cargo test --release --workspace`。預期：全部 PASS。Global Constraints 的檢查全過。
 - [ ] **Step 5：快取重跑與記憶體量測**（免費，只讀快取）
@@ -326,7 +349,7 @@
   預期：NB3 頁（1、2、7、8、12、16、18）的逐頁指標與 `archive/nb3-eval/C/eval-h` 相同。退回頁 p3、p4、p5 走本機流程，結果本來就不固定，可能有少量差異。
 - [ ] **Step 7：提交**
   ```bash
-  git add crates/n2p-build/src/lib.rs crates/n2p-pipeline/src/spill.rs crates/n2p-pipeline/src/lib.rs crates/n2p-pipeline/src/cloud_layers.rs
+  git add crates/n2p-build/src/lib.rs crates/n2p-pipeline/src/spill.rs crates/n2p-pipeline/src/lib.rs crates/n2p-pipeline/src/cloud_layers.rs crates/n2p-cloud/src/layers.rs
   git commit -m "refactor(build,pipeline): NB3 場景暫存到磁碟，組頁時逐頁載入"
   ```
   若 n2p-build 的其他測試檔也因 `PageInput` 改動而修改，一併列出檔名加入。
@@ -379,6 +402,7 @@ pub fn migrate_legacy(legacy: &dyn SecretStore, target: &dyn SecretStore) -> Res
   2. 寫入成功後，才呼叫 `legacy.delete()`，回傳 `Ok(true)`。
   3. `target.set` 失敗時回傳錯誤，舊檔保留。
   4. 舊檔沒有值時回傳 `Ok(false)`。
+- 本機現況（2026-12-09 檢查）：`~/Library/Application Support/com.yikai.nblm2pptx/cloud.json` 不存在，所以開發機上的第一次執行不會搬移任何金鑰。
 - **CLI 金鑰來源**依序為 `--gemini-key`、`GEMINI_API_KEY`、`load_saved_key()`（修 #10a）：
   - `--cloud-layers` 搭配 `--gemini-key` 時拒絕：「`--cloud-layers` 不接受 `--gemini-key`：金鑰會留在 shell 歷史與行程清單。請改用環境變數 GEMINI_API_KEY，或在 App 中存入金鑰。」
   - `--cloud-refine`、`--cloud-inpaint` 仍接受 `--gemini-key`，但在 stderr 印「警告：`--gemini-key` 會讓金鑰留在 shell 歷史與行程清單，建議改用環境變數 GEMINI_API_KEY。」
@@ -758,7 +782,7 @@ impl Consent { pub fn from_command_line_flag() -> Self }   // 使用者明確下
   2. 每個退回頁一行：「退回本機 p{頁}：{原因}」。
   3. 「費用約 US${cost:.4}（只計入已收到回應的呼叫；逾時或中斷的呼叫可能另有計費）」。
   4. 預掃 token 大於 0 時：「精細模式預掃 token：輸入 {in}、輸出 {out}（另計，未含在上方費用）」。
-  5. `mode == Standard` 時：「標準模式對分格漫畫拆得較粗：格內人物可能留在整格圖裡；需要時改用精細模式。」（§8 揭露）
+  5. `mode == Standard` 時：「標準模式對分格漫畫拆得較粗：格內人物可能留在整格圖裡。」（§8 揭露）
 - **闔螢幕提示**：轉換中、且有 NB3 工作時，在進度列下方顯示「轉換中請勿闔上螢幕：闔上會讓電腦睡眠，中斷雲端處理。」
   - 防止閒置睡眠已由 `activity.rs` 處理：它用的 `NSActivityOptions::UserInitiated` 已包含 `IdleSystemSleepDisabled`，不需要改。
 - **取消按鈕**：按下後文字改為「取消中…」。
@@ -855,56 +879,81 @@ impl Consent { pub fn from_command_line_flag() -> Self }   // 使用者明確下
 
 ---
 
+## 審查點：全分支審查與修正（Task 9 之後、Task 10 之前）
+
+- [ ] **Step 1：** 依執行技能（subagent-driven-development 或 executing-plans）做全分支審查，並完成修正。範圍是目前分支相對於 `main` 的全部變更。
+- [ ] **Step 2：** 修正後執行 `cargo test --release --workspace`。預期：PASS。Global Constraints 的檢查全過。
+- **規則**：停止點 D 之後，若有任何修改碰到 `n2p-gui`、`n2p-cloud`、`n2p-pipeline` 的程式碼，要請使用者重跑停止點 D 的第 3–9 步。Task 11 只改版本檔，不在此限。
+
+---
+
 ### Task 10：沙盒版手動走過（停止點 D，付費約 US$1–2）
 
 **Files:** Local only：`archive/nb3-eval/D/`、`archive/nb3-eval/ledger.csv`
 
 - [ ] **Step 1：** 執行 `./scripts/package-macos-app.sh --sandbox-test`。預期：成功，最後印出 .app 的路徑。
-- [ ] **Step 2：停止點 D。** 把下列清單交給使用者執行，然後等待回覆。
-  1. 開啟沙盒版 App。開始螢幕錄影；這段錄影就是審查用的示範影片。
-  2. 拖入 `macos-app/fixtures/floyd.pdf`，輸出版本選「物件版」，選擇輸出資料夾。
-  3. 「進階設定」→ 勾選「用 Nano Banana 3 拆解圖層」。確認同意畫面出現，按「同意並啟用」。
-  4. 貼上金鑰（可用 `security find-generic-password -s nblm2pptx-gemini -w | pbcopy` 複製），然後點別處，讓欄位失去焦點。
-  5. 細度選「標準」→ 開始轉換。確認畫面應顯示「將送出 2 頁」→ 開始轉換。觀察逐頁進度。完成後展開報告，確認有 NB3 頁、費用、揭露文字。停止錄影。
-  6. 結束 App 後重開：金鑰欄應有值（鑰匙圈讀取正常），且仍是勾選狀態（同意紀錄正常）。
-  7. （選做，可能計費約 US$0.6）細度選「精細」→ 開始轉換 → 約 20 秒後按「取消」：應在 2 秒內顯示已取消。
-  8. 按「刪除金鑰」→ 取消勾選 → 結束 App 後重開：金鑰欄應為空白，且未勾選。
+- [ ] **Step 2：沙盒版同意畫面截圖**（代理執行，免費）
+  1. 以背景方式直接執行 .app 內的 `Contents/MacOS/n2p-gui`，帶入環境變數：
+     ```bash
+     N2P_GUI_ADVANCED=1 N2P_GUI_NB3=standard \
+       N2P_GUI_SCREENSHOT_DIR="$PWD/../archive/nb3-eval/D/sandbox-consent" N2P_GUI_SCREENSHOT_EVERY=2 \
+       "<.app 路徑>/Contents/MacOS/n2p-gui"
+     ```
+  2. 取得至少一張截圖後，結束這個自己啟動的行程。
+  3. 預期：截圖中可以看到同意畫面。沙盒容器裡還沒有同意紀錄，所以會跳出同意畫面。
+  4. 若截圖資料夾是空的（沙盒不允許寫入該路徑），把截圖資料夾改到沙盒容器內，在帳本註明實際路徑。
+- [ ] **Step 3：停止點 D。** 把下列清單交給使用者執行，然後等待回覆。
+  1. 開啟沙盒版 App。拖入 `macos-app/fixtures/floyd.pdf`，輸出版本選「物件版」，選擇輸出資料夾。
+  2. 「進階設定」→ 勾選「用 Nano Banana 3 拆解圖層」。確認同意畫面出現，按「同意並啟用」。
+  3. **先用假金鑰測連線（免費）**：金鑰欄輸入 `AQ.not-a-real-key` → 細度選「標準」→ 開始轉換 → 確認畫面按「開始轉換」。預期：轉換中止，訊息帶有 Google 回傳的錯誤（例如 HTTP 400、API key not valid）。這證明沙盒裡的 curl 連得到 Google。若訊息是 curl、連線失敗或結束碼 6、7，停在這裡回報。
+  4. 開始螢幕錄影；這段錄影就是審查用的示範影片。
+  5. 貼上真正的金鑰（可用 `security find-generic-password -s nblm2pptx-gemini -w | pbcopy` 複製），然後點別處，讓欄位失去焦點。
+  6. 開始轉換。確認畫面應顯示「將送出 2 頁」→ 開始轉換。觀察逐頁進度。完成後展開報告，確認有 NB3 頁、費用、揭露文字。停止錄影。
+  7. 結束 App 後重開：金鑰欄應有值（鑰匙圈讀取正常），且仍是勾選狀態（同意紀錄正常）。
+  8. （選做，可能計費約 US$0.6）細度選「精細」→ 開始轉換 → 約 20 秒後按「取消」：應在 2 秒內顯示已取消。
+  9. 按「刪除金鑰」→ 取消勾選 → 結束 App 後重開：金鑰欄應為空白，且未勾選。
 
   請使用者回報：每一步的結果、報告中的費用數字、示範影片的存放位置。
-- [ ] **Step 3：使用者回覆後，代理核對**
+- [ ] **Step 4：使用者回覆後，代理核對**
   - 執行 `pgrep -x curl`。預期：沒有輸出，表示沒有殘留的 curl。
   - 解壓使用者輸出的 PPTX，數 `NB3_` 開頭的元件。預期：至少 1 個。
-  - 執行 `security find-generic-password -s com.yikai.nblm2pptx.gemini`。預期：結束碼 44（第 8 步已刪除金鑰）。
+  - 執行 `security find-generic-password -s com.yikai.nblm2pptx.gemini`。預期：結束碼 44（第 9 步已刪除金鑰）。
   - 依報告的費用更新帳本。
-- [ ] **Step 4：判斷結果**
-  - 第 3–5 步因連線失敗而中止（訊息含 curl、連線、結束碼 6 或 7）：停下詢問使用者。改用 NSURLSession 傳輸需要另外設計，不在本計畫內。
-  - 第 4 步或第 6 步的鑰匙圈失敗：停下詢問使用者。
+- [ ] **Step 5：判斷結果**
+  - 第 3 步或第 6 步因連線失敗而中止：停下詢問使用者。改用 NSURLSession 傳輸需要另外設計，不在本計畫內。
+  - 第 5 步或第 7 步的鑰匙圈失敗：停下詢問使用者。
   - 全部通過：在帳本記錄「M5 手動走過、M6 沙盒實測通過」與費用，進入 Task 11。
 
 ---
 
-### Task 11：0.3.0 版本與發行說明
+### Task 11：0.3.0 版本、打包與發行說明
 
 **Files:**
 - Modify `macos-app/Cargo.toml`（workspace `version`）、`macos-app/macos/appstore-build-number`、`Cargo.lock`
-- Local only：`archive/release-0.3.0-notes.md`
+- Local only：`archive/release-0.3.0-notes.md`、`macos-app/dist/`
 
 **規則：**
 - workspace 版本從 `0.2.0` 改為 `0.3.0`。
 - `macos/appstore-build-number` 從 `3` 改為 `4`。
+- `dist/NBLM2PPTX.pkg` 目前是 0.2.0 (3) 的舊產物。版本號一改，fastlane 測試 T8 就會因版本不一致而失敗，所以本 Task 在改版本後立刻重新打包，再跑 fastlane 測試。
 - 發行說明草稿（請在審閱本計畫時確認），寫入 `archive/release-0.3.0-notes.md`：
   ```
   ## 0.3.0
   - 新增選用的雲端模式（App Store 版與獨立版）：用 Google Nano Banana 3 把每頁拆成背景、物件、形狀與文字，物件可以個別移動。需要自備已開通計費的 Google Gemini API Key，費用由你的帳號支付（標準約 US$0.5／頁，精細約 US$0.6–1.0／頁）。啟用前會顯示資料傳送說明並取得同意。
-  - 已知限制：標準模式對分格漫畫拆得較粗，格內人物可能留在整格圖裡；需要時改用精細模式。品質檢查未通過的頁面會自動改用本機流程。
+  - 已知限制：標準模式對分格漫畫拆得較粗，格內人物可能留在整格圖裡。品質檢查未通過的頁面會自動改用本機流程。
   - 金鑰改存 macOS 鑰匙圈；舊版存在設定檔的金鑰會自動搬移。
   - GUI 移除「Gemini 雲端語意精修」與「局部無痕去字」選項（指令列保留）。
   - Windows 版編入同一套雲端模式，但未在 Windows 實機驗證。
   ```
 
 - [ ] **Step 1：** 修改版本號與 build number，然後執行 `cargo build --release -q`，讓 `Cargo.lock` 更新版本號。
-- [ ] **Step 2：** 執行 `cargo test --release --workspace`。預期：PASS。Global Constraints 的檢查全過。
-- [ ] **Step 3：提交**
+- [ ] **Step 2：** 執行 `cargo test --release --workspace`。預期：PASS。除了 fastlane 測試之外，Global Constraints 的檢查全過。
+- [ ] **Step 3：** 執行 `./scripts/package-macos-app.sh --app-store`，再執行 `ruby fastlane/tests/upload_verified_test.rb`。預期：全過，其中：
+  - T8b（真實 pkg）通過：有端點也有標記；
+  - T8、T9、T11 讀到的版本為 0.3.0 (4)。
+- [ ] **Step 4：** 執行 `./scripts/package-macos-app.sh --developer-id --zip`。預期：成功。這一步不公證，因為公證會上傳到 Apple。
+- [ ] **Step 5：** 執行 `./scripts/package-windows.sh`。預期：產出 Windows x64 zip。只做交叉編譯（§6.12）。
+- [ ] **Step 6：提交**
   ```bash
   git add Cargo.toml Cargo.lock macos/appstore-build-number
   git commit -m "chore: 版本 0.3.0（App Store build 4）"
@@ -912,15 +961,9 @@ impl Consent { pub fn from_command_line_flag() -> Self }   // 使用者明確下
 
 ---
 
-## 收尾：全分支審查、打包、停止點 E
+## 收尾：停止點 E
 
-- [ ] **Step 1：** 依執行技能（subagent-driven-development 或 executing-plans）做全分支審查，並完成修正。
-- [ ] **Step 2：** 執行 `./scripts/package-macos-app.sh --app-store`，再執行 `ruby fastlane/tests/upload_verified_test.rb`。預期：
-  - T8b（真實 pkg）通過：有端點也有標記；
-  - T8、T9、T11 的版本為 0.3.0 (4)。
-- [ ] **Step 3：** 執行 `./scripts/package-macos-app.sh --developer-id --zip`。預期：成功。這一步不公證，因為公證會上傳到 Apple。
-- [ ] **Step 4：** 執行 `./scripts/package-windows.sh`。預期：產出 Windows x64 zip。只做交叉編譯（§6.12）。
-- [ ] **Step 5：停止點 E。** 向使用者回報：測試、打包、帳本費用、延後的小問題，以及需要使用者決定或執行的事項（建議順序）：
+- [ ] **Step 1：停止點 E。** 向使用者回報：測試、打包、帳本費用、延後的小問題，以及需要使用者決定或執行的事項（建議順序）：
   1. 改寫 1ae0702 的歷史後推送分支。
   2. 合併到 main。`PRIVACY.md` 是 App Store 隱私權政策網址，合併後才會生效，必須在送審之前完成。
   3. 上傳示範影片，把連結填進本機 `APP_STORE.md` 的審查備註。
