@@ -2,7 +2,7 @@
 
 use n2p_layout::{Block, LayoutPage};
 use n2p_ooxml::{Align, Rect};
-use n2p_svgscene::{Item, Scene, TextAnchor, TextItem, TextLine};
+use n2p_svgscene::{Item, PathCmd, Scene, TextAnchor, TextItem, TextLine};
 
 use crate::fontsize;
 
@@ -87,7 +87,13 @@ struct SvgLine {
     norm: String,
     rect: Rect,
     size_pt: f64,
+    /// 沿路徑文字（`textPath`）的旋轉角度；一般文字為 `None`。
+    rot_deg: Option<f64>,
 }
+
+/// 沿路徑文字的 Vision 字級只在 SVG 估計值的這個倍數範圍內才採用
+/// （弧形文字的 Vision 外框是整段弧的外接矩形，字級容易高估）。
+const PATH_SIZE_TRUST: (f64, f64) = (0.5, 2.0);
 
 struct VisionLine {
     block: usize,
@@ -153,6 +159,98 @@ fn svg_line_rect(
     Some((rect, size * sy))
 }
 
+/// 路徑總長的中點與該處切線角（度，投影片 pt 座標）。
+fn path_midpoint(cmds: &[PathCmd], scene: &Scene, sx: f64, sy: f64) -> Option<((f64, f64), f64)> {
+    let (ox, oy, _, _) = scene.view_box;
+    let pt = |x: f64, y: f64| ((x - ox) * sx, (y - oy) * sy);
+    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let (mut cur, mut start) = ((0.0, 0.0), (0.0, 0.0));
+    for c in cmds {
+        match *c {
+            PathCmd::MoveTo(x, y) => {
+                cur = pt(x, y);
+                start = cur;
+            }
+            PathCmd::LineTo(x, y) => {
+                let p = pt(x, y);
+                segs.push((cur, p));
+                cur = p;
+            }
+            PathCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                let (p0, p1, p2, p3) = (cur, pt(x1, y1), pt(x2, y2), pt(x, y));
+                let mut prev = p0;
+                for i in 1..=32 {
+                    let t = i as f64 / 32.0;
+                    let u = 1.0 - t;
+                    let (a, b, c2, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    let p = (
+                        a * p0.0 + b * p1.0 + c2 * p2.0 + d * p3.0,
+                        a * p0.1 + b * p1.1 + c2 * p2.1 + d * p3.1,
+                    );
+                    segs.push((prev, p));
+                    prev = p;
+                }
+                cur = p3;
+            }
+            PathCmd::Close => {
+                segs.push((cur, start));
+                cur = start;
+            }
+        }
+    }
+    let len = |(a, b): &((f64, f64), (f64, f64))| (b.0 - a.0).hypot(b.1 - a.1);
+    let total: f64 = segs.iter().map(len).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut remaining = total / 2.0;
+    for seg in &segs {
+        let l = len(seg);
+        if l > 0.0 && remaining <= l {
+            let (a, b) = *seg;
+            let t = remaining / l;
+            let mid = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+            return Some((mid, (b.1 - a.1).atan2(b.0 - a.0).to_degrees()));
+        }
+        remaining -= l;
+    }
+    None
+}
+
+/// 沿路徑文字的文字框：未旋轉時的外框，中心在路徑中點；另回傳字級與旋轉角。
+fn path_line_rect(
+    line: &TextLine,
+    cmds: &[PathCmd],
+    scene: &Scene,
+    sx: f64,
+    sy: f64,
+) -> Option<(Rect, f64, f64)> {
+    let size = line.runs.first()?.size;
+    let width: f64 = line
+        .runs
+        .iter()
+        .map(|r| {
+            fontsize::full_width_units(&r.text) * r.size
+                + r.letter_spacing * r.text.chars().count() as f64
+        })
+        .sum();
+    let ((cx, cy), rot) = path_midpoint(cmds, scene, sx, sy)?;
+    let k = (sx + sy) / 2.0;
+    let (hw, hh) = (width * k / 2.0, (ASCENT_EM + DESCENT_EM) * size * k / 2.0);
+    Some((
+        Rect::ltrb(cx - hw, cy - hh, cx + hw, cy + hh),
+        size * k,
+        rot,
+    ))
+}
+
+/// 以中心縮放外框。
+fn scale_about_center(r: Rect, k: f64) -> Rect {
+    let (cx, cy) = center(&r);
+    let (hw, hh) = (r.width_pt() * k / 2.0, r.height_pt() * k / 2.0);
+    Rect::ltrb(cx - hw, cy - hh, cx + hw, cy + hh)
+}
+
 fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
@@ -197,13 +295,20 @@ pub(crate) fn anchor_texts(
                 if text.is_empty() {
                     continue;
                 }
-                if let Some((rect, size_pt)) = svg_line_rect(line, t.anchor, scene, sx, sy) {
+                let placed = match &t.on_path {
+                    Some(cmds) => path_line_rect(line, cmds, scene, sx, sy)
+                        .map(|(rect, size_pt, rot)| (rect, size_pt, Some(rot))),
+                    None => svg_line_rect(line, t.anchor, scene, sx, sy)
+                        .map(|(rect, size_pt)| (rect, size_pt, None)),
+                };
+                if let Some((rect, size_pt, rot_deg)) = placed {
                     svg_lines.push(SvgLine {
                         layer: li,
                         item: ii,
                         norm: normalize(&text),
                         rect,
                         size_pt,
+                        rot_deg,
                     });
                 }
             }
@@ -270,6 +375,7 @@ pub(crate) fn anchor_texts(
     let ratios: Vec<f64> = svg_lines
         .iter()
         .zip(&svg_match)
+        .filter(|(s, _)| s.rot_deg.is_none())
         .filter_map(|(s, m)| {
             m.map(|vi| block_size(vision_lines[vi].block) / s.size_pt.max(f64::EPSILON))
         })
@@ -284,6 +390,42 @@ pub(crate) fn anchor_texts(
         let Some(&first_k) = mine.first() else {
             continue;
         };
+        if let Some(rot) = svg_lines[first_k].rot_deg {
+            // 沿路徑文字：位置與角度取自路徑；Vision 字級在可信範圍內才採用。
+            let base = &svg_lines[first_k];
+            let svg_size = base.size_pt * page_ratio;
+            let vision_size = svg_match[first_k]
+                .map(|vi| block_size(vision_lines[vi].block))
+                .filter(|v| {
+                    (PATH_SIZE_TRUST.0 * svg_size..=PATH_SIZE_TRUST.1 * svg_size).contains(v)
+                });
+            let font_size_pt = vision_size.unwrap_or(svg_size);
+            let run = t.lines.iter().flat_map(|l| l.runs.first()).next();
+            out.push(AnchoredText {
+                layer_index: li,
+                item_index: ii,
+                lines: t
+                    .lines
+                    .iter()
+                    .map(line_text)
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+                rect: scale_about_center(base.rect, font_size_pt / base.size_pt.max(f64::EPSILON)),
+                font_size_pt,
+                rgb: run.map_or([0, 0, 0], |r| r.fill),
+                family: run.and_then(|r| r.family.clone()),
+                bold: run.is_some_and(|r| r.weight >= 600),
+                align: Align::Center,
+                letter_spacing_pt: run.map_or(0.0, |r| r.letter_spacing * (sx + sy) / 2.0),
+                rot_deg: rot,
+                source: if vision_size.is_some() {
+                    TextSource::Matched
+                } else {
+                    TextSource::SvgOnly
+                },
+            });
+            continue;
+        }
         let mut rect: Option<Rect> = None;
         let mut matched_sizes = Vec::new();
         for &k in &mine {
@@ -568,6 +710,46 @@ pub(crate) mod tests {
             rect_eq(&out[0].rect, 920.0, 33.0, 1080.0, 53.0),
             "{:?}",
             out[0].rect
+        );
+    }
+    fn path_item(text: &str, cmds: Vec<n2p_svgscene::PathCmd>) -> TextItem {
+        let mut t = text_item(text, 0.0, 0.0, 20.0);
+        t.anchor = TextAnchor::Middle;
+        t.on_path = Some(cmds);
+        t
+    }
+
+    #[test]
+    fn text_path_label_sits_at_path_midpoint_with_tangent() {
+        use n2p_svgscene::PathCmd::{LineTo, MoveTo};
+        let s = scene(vec![
+            path_item("水平標籤", vec![MoveTo(10.0, 250.0), LineTo(410.0, 250.0)]),
+            path_item("垂直標籤", vec![MoveTo(500.0, 50.0), LineTo(500.0, 450.0)]),
+        ]);
+        let out = anchor_texts(&s, &layout(vec![]), 1.0, 1.0, 1.0);
+        assert_eq!(out.len(), 2);
+        let c = |r: &Rect| {
+            (
+                (r.left_pt + r.right_pt) / 2.0,
+                (r.top_pt + r.bottom_pt) / 2.0,
+            )
+        };
+        let (h, v) = (&out[0], &out[1]);
+        assert!(h.rot_deg.abs() < 1e-9, "{}", h.rot_deg);
+        let (x, y) = c(&h.rect);
+        assert!(
+            (x - 210.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6,
+            "({x},{y})"
+        );
+        assert!(
+            h.rect.width_pt() > h.rect.height_pt(),
+            "文字框沿路徑方向較寬"
+        );
+        assert!((v.rot_deg - 90.0).abs() < 1e-9, "{}", v.rot_deg);
+        let (x, y) = c(&v.rect);
+        assert!(
+            (x - 500.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6,
+            "({x},{y})"
         );
     }
 }

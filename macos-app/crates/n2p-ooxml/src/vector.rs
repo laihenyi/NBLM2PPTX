@@ -195,6 +195,44 @@ fn geometry_element(geom: &Geometry) -> Element {
     }
 }
 
+/// `a:effectLst`，子節點依 CT_EffectList 順序：`glow` 在 `outerShdw` 之前。沒有效果時回傳 `None`。
+fn effect_list(effects: &[EffectSpec]) -> Option<Element> {
+    if effects.is_empty() {
+        return None;
+    }
+    let glows = effects.iter().filter_map(|e| match *e {
+        EffectSpec::Glow {
+            radius_pt,
+            rgb,
+            alpha,
+        } => Some(
+            Element::new("a:glow")
+                .attr("rad", emu_from_pt(radius_pt).max(0).to_string())
+                .child(srgb(rgb, alpha)),
+        ),
+        _ => None,
+    });
+    let shadows = effects.iter().filter_map(|e| match *e {
+        EffectSpec::OuterShadow {
+            dist_pt,
+            dir_deg,
+            blur_pt,
+            rgb,
+            alpha,
+        } => Some(
+            Element::new("a:outerShdw")
+                .attr("blurRad", emu_from_pt(blur_pt).max(0).to_string())
+                .attr("dist", emu_from_pt(dist_pt).max(0).to_string())
+                .attr("dir", angle_units(dir_deg).to_string())
+                .attr("algn", "ctr")
+                .attr("rotWithShape", "0")
+                .child(srgb(rgb, alpha)),
+        ),
+        _ => None,
+    });
+    Some(Element::new("a:effectLst").children(glows.chain(shadows)))
+}
+
 fn line_element(line: Option<&LineSpec>) -> Element {
     match line {
         Some(l) => Element::new("a:ln")
@@ -205,7 +243,7 @@ fn line_element(line: Option<&LineSpec>) -> Element {
 }
 
 impl VectorShape {
-    /// 產生 `<p:sp>`。`effects` 為空時不輸出 `effectLst`（效果輸出見 Task 10）。
+    /// 產生 `<p:sp>`。`effects` 為空時不輸出 `effectLst`。
     pub fn build(&self, shape_id: u32) -> Element {
         let (x, y) = self.rect.emu_offset();
         let (cx, cy) = self.rect.emu_extent();
@@ -225,11 +263,14 @@ impl VectorShape {
                     .attr("cx", cx.max(0).to_string())
                     .attr("cy", cy.max(0).to_string()),
             );
-        let sp_pr = Element::new("p:spPr")
+        let mut sp_pr = Element::new("p:spPr")
             .child(xfrm)
             .child(geometry_element(&self.geom))
             .child(fill_element(&self.fill))
             .child(line_element(self.line.as_ref()));
+        if let Some(effects) = effect_list(&self.effects) {
+            sp_pr = sp_pr.child(effects);
+        }
         Element::new("p:sp")
             .child(
                 Element::new("p:nvSpPr")
@@ -461,6 +502,53 @@ mod tests {
             "{xml}"
         );
         assert!(xml.contains(r#"<a:ln w="25400">"#), "{xml}");
+    }
+
+    #[test]
+    fn shadow_writes_outer_shdw_with_emu_and_angle() {
+        let mut s = shape(rect_geom(), Fill::None);
+        s.effects = vec![EffectSpec::OuterShadow {
+            dist_pt: 3.0,
+            dir_deg: 90.0,
+            blur_pt: 4.0,
+            rgb: [0x11, 0x22, 0x33],
+            alpha: 0.5,
+        }];
+        let xml = xml_of(s.build(7));
+        assert!(
+            xml.contains(concat!(
+                r#"</a:ln><a:effectLst><a:outerShdw blurRad="50800" dist="38100" dir="5400000" algn="ctr" rotWithShape="0">"#,
+                r#"<a:srgbClr val="112233"><a:alpha val="50000"/></a:srgbClr></a:outerShdw></a:effectLst>"#
+            )),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn glow_precedes_outer_shadow_in_effect_list() {
+        let mut s = shape(rect_geom(), Fill::None);
+        s.effects = vec![
+            EffectSpec::OuterShadow {
+                dist_pt: 0.0,
+                dir_deg: 0.0,
+                blur_pt: 1.0,
+                rgb: [0, 0, 0],
+                alpha: 1.0,
+            },
+            EffectSpec::Glow {
+                radius_pt: 2.0,
+                rgb: [0xFD, 0xF4, 0xDC],
+                alpha: 0.8,
+            },
+        ];
+        let xml = xml_of(s.build(7));
+        assert!(
+            xml.contains(concat!(
+                r#"<a:effectLst><a:glow rad="25400"><a:srgbClr val="FDF4DC"><a:alpha val="80000"/></a:srgbClr></a:glow>"#,
+                r#"<a:outerShdw blurRad="12700" dist="0" dir="0" algn="ctr" rotWithShape="0">"#
+            )),
+            "{xml}"
+        );
     }
 
     #[test]

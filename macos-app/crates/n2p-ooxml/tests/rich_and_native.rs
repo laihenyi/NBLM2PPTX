@@ -12,6 +12,45 @@ use n2p_ooxml::{
 };
 use n2p_ooxml::{Fill, GeomCmd, Geometry, GradStop, LineSpec, VectorShape};
 
+fn xml_of(el: Element) -> String {
+    let doc = n2p_ooxml::xml::Document {
+        declaration: None,
+        root: el,
+    };
+    String::from_utf8(n2p_ooxml::xml::to_bytes(&doc).unwrap()).unwrap()
+}
+
+#[test]
+fn text_box_rotation_writes_xfrm_rot() {
+    let mut tb = TextBox::new("T", "沿弧", Rect::ltrb(0.0, 0.0, 100.0, 20.0));
+    tb.rot_deg = 30.0;
+    let xml = xml_of(tb.build(5));
+    assert!(xml.contains(r#"<a:xfrm rot="1800000">"#), "{xml}");
+}
+
+#[test]
+fn zero_rotation_omits_rot() {
+    let tb = TextBox::new("T", "沿弧", Rect::ltrb(0.0, 0.0, 100.0, 20.0));
+    let xml = xml_of(tb.build(5));
+    assert!(!xml.contains("rot="), "{xml}");
+    assert!(!xml.contains("spc="), "字距 0 應省略：{xml}");
+}
+
+#[test]
+fn letter_spacing_writes_spc_on_plain_and_rich_runs() {
+    let mut plain = TextBox::new("T", "字距", Rect::ltrb(0.0, 0.0, 100.0, 20.0));
+    plain.letter_spacing_pt = 1.5;
+    assert!(xml_of(plain.build(5)).contains(r#"spc="150""#));
+    let mut rich = TextBox::new("T", "", Rect::ltrb(0.0, 0.0, 100.0, 20.0)).rich_paragraphs(vec![
+        RichParagraph {
+            items: vec![RichItem::Run(TextRun::new("字距"))],
+            ..Default::default()
+        },
+    ]);
+    rich.letter_spacing_pt = 1.5;
+    assert!(xml_of(rich.build(5)).contains(r#"spc="150""#));
+}
+
 fn blank_deck() -> Deck {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/probe-pptx/sz_16x9.pptx");

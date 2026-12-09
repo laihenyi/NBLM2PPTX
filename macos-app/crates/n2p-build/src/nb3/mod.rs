@@ -16,11 +16,11 @@ use n2p_core::{BBox, RgbImage};
 use n2p_image::Mask;
 use n2p_image::composite::DEFAULT_FEATHER_PX;
 use n2p_ooxml::{
-    Anchor, AutoFit, Deck, Fill, GeomCmd, Geometry, GradStop, GroupMember, GroupShape, LineSpec,
-    Picture, Rect, RichItem, RichParagraph, SlideSize, TextBox, TextRun, VectorShape, Wrap,
-    emu_from_pt,
+    Anchor, AutoFit, Deck, EffectSpec, Fill, GeomCmd, Geometry, GradStop, GroupMember, GroupShape,
+    LineSpec, Picture, Rect, RichItem, RichParagraph, SlideSize, TextBox, TextRun, VectorShape,
+    Wrap, emu_from_pt,
 };
-use n2p_svgscene::{Clip, Geom, Item, Paint, PathCmd, Scene, Shape};
+use n2p_svgscene::{Clip, Effect, Geom, Item, Paint, PathCmd, Scene, Shape};
 
 use crate::{
     BackgroundResolution, BuildOptions, CustomInpaintHook, EraseRegion, Error, PageInput,
@@ -237,7 +237,7 @@ fn plan_scene_page(
                 None => skipped_text += 1,
             }
         } else {
-            let r = anchored.rect;
+            let r = rotated_bounds(anchored.rect, anchored.rot_deg);
             mark_rect(
                 &mut text_mask,
                 r.left_pt * px_per_pt.0,
@@ -491,6 +491,21 @@ fn encode_background(
     elements::encode_background_image(&image, allow_smart_jpeg)
 }
 
+/// 外框繞中心旋轉 `rot_deg` 後的軸對齊外接矩形。
+fn rotated_bounds(r: Rect, rot_deg: f64) -> Rect {
+    if rot_deg == 0.0 {
+        return r;
+    }
+    let (s, c) = rot_deg.to_radians().sin_cos();
+    let (hw, hh) = (r.width_pt() / 2.0, r.height_pt() / 2.0);
+    let (ew, eh) = (hw * c.abs() + hh * s.abs(), hw * s.abs() + hh * c.abs());
+    let (cx, cy) = (
+        (r.left_pt + r.right_pt) / 2.0,
+        (r.top_pt + r.bottom_pt) / 2.0,
+    );
+    Rect::ltrb(cx - ew, cy - eh, cx + ew, cy + eh)
+}
+
 fn union_rect(a: Rect, b: Rect) -> Rect {
     Rect::ltrb(
         a.left_pt.min(b.left_pt),
@@ -697,9 +712,40 @@ pub(crate) fn vector_from_shape(shape: &Shape, name: &str, map: &SlideMap) -> Op
             alpha: s.alpha,
             width_pt: s.width * map.mean_scale(),
         }),
-        effects: Vec::new(),
+        effects: shape
+            .effect
+            .map(|e| effect_from(e, map))
+            .into_iter()
+            .collect(),
         rot_deg: 0.0,
     })
+}
+
+/// 場景效果 → DrawingML 效果（規則見計畫 Task 10）。
+fn effect_from(effect: Effect, map: &SlideMap) -> EffectSpec {
+    match effect {
+        Effect::Shadow {
+            dx,
+            dy,
+            blur,
+            rgb,
+            alpha,
+        } => {
+            let (x, y) = (dx * map.sx, dy * map.sy);
+            EffectSpec::OuterShadow {
+                dist_pt: x.hypot(y),
+                dir_deg: y.atan2(x).to_degrees(),
+                blur_pt: blur * 2.0 * map.mean_scale(),
+                rgb,
+                alpha,
+            }
+        }
+        Effect::Glow { radius, rgb, alpha } => EffectSpec::Glow {
+            radius_pt: radius * map.mean_scale(),
+            rgb,
+            alpha,
+        },
+    }
 }
 
 fn fill_from(paint: &Paint, rect: Rect, map: &SlideMap) -> Fill {
@@ -777,6 +823,8 @@ fn text_box_from(anchored: &AnchoredText, env: &TextEnv<'_>, font_files: &[Strin
                 .collect(),
         );
     text_box.anchor = Anchor::Top;
+    text_box.rot_deg = anchored.rot_deg;
+    text_box.letter_spacing_pt = anchored.letter_spacing_pt;
     if let Some(ea) = env.east_asian_font.or(svg_family) {
         text_box = text_box.east_asian_font(ea);
     }
@@ -1150,5 +1198,91 @@ mod tests {
             }
             other => panic!("應退回本機：{other:?}"),
         }
+    }
+    #[test]
+    fn shape_effects_convert_to_slide_units() {
+        // sx = 2、sy = 1。
+        let map = SlideMap::new((0.0, 0.0, 100.0, 100.0), 200.0, 100.0);
+        let mut shape = rect_shape(rectf(0.0, 0.0, 10.0, 10.0), 0.0);
+        shape.effect = Some(n2p_svgscene::Effect::Shadow {
+            dx: 3.0,
+            dy: 4.0,
+            blur: 2.0,
+            rgb: [1, 2, 3],
+            alpha: 0.5,
+        });
+        let v = vector_from_shape(&shape, "n", &map).unwrap();
+        let [
+            n2p_ooxml::EffectSpec::OuterShadow {
+                dist_pt,
+                dir_deg,
+                blur_pt,
+                rgb,
+                alpha,
+            },
+        ] = v.effects[..]
+        else {
+            panic!("{:?}", v.effects)
+        };
+        assert!((dist_pt - 6.0f64.hypot(4.0)).abs() < 1e-9, "{dist_pt}");
+        assert!(
+            (dir_deg - 4.0f64.atan2(6.0).to_degrees()).abs() < 1e-9,
+            "{dir_deg}"
+        );
+        assert!(
+            (blur_pt - 6.0).abs() < 1e-9,
+            "blur × 2 × 平均縮放：{blur_pt}"
+        );
+        assert_eq!((rgb, alpha), ([1, 2, 3], 0.5));
+
+        shape.effect = Some(n2p_svgscene::Effect::Glow {
+            radius: 4.0,
+            rgb: [9, 9, 9],
+            alpha: 0.8,
+        });
+        let v = vector_from_shape(&shape, "n", &map).unwrap();
+        assert_eq!(
+            v.effects,
+            [n2p_ooxml::EffectSpec::Glow {
+                radius_pt: 6.0,
+                rgb: [9, 9, 9],
+                alpha: 0.8
+            }]
+        );
+    }
+
+    #[test]
+    fn rotated_text_bounds_cover_the_turned_box() {
+        let b = rotated_bounds(Rect::ltrb(0.0, 0.0, 100.0, 20.0), 90.0);
+        assert!(
+            (b.left_pt - 40.0).abs() < 1e-9 && (b.right_pt - 60.0).abs() < 1e-9,
+            "{b:?}"
+        );
+        assert!(
+            (b.top_pt + 40.0).abs() < 1e-9 && (b.bottom_pt - 60.0).abs() < 1e-9,
+            "{b:?}"
+        );
+    }
+
+    #[test]
+    fn text_path_label_becomes_rotated_text_box() {
+        use n2p_svgscene::PathCmd::{LineTo, MoveTo};
+        let mut label = text("沿線", 0.0, 0.0);
+        if let Item::Text(t) = &mut label {
+            t.on_path = Some(vec![MoveTo(400.0, 100.0), LineTo(400.0, 400.0)]);
+            t.anchor = TextAnchor::Middle;
+        }
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![bg_layer(), layer("label", vec![label])],
+        };
+        let (deck, report) = build(&scene);
+        assert_eq!(report.pages[0].source, PageSource::Nb3);
+        let xml =
+            String::from_utf8(n2p_ooxml::xml::to_bytes(&deck.slide(0).unwrap()).unwrap()).unwrap();
+        assert!(
+            xml.contains(r#"<a:xfrm rot="5400000">"#),
+            "垂直路徑 → 旋轉 90°"
+        );
     }
 }
