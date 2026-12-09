@@ -647,7 +647,7 @@ impl App {
                 let label = format!("開始轉換（{count} 份）");
                 if ui
                     .add_enabled(
-                        count > 0 && !self.fetching,
+                        count > 0 && !self.fetching && self.settings.cloud_blocker().is_none(),
                         egui::Button::new(RichText::new(label).strong()),
                     )
                     .clicked()

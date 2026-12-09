@@ -150,6 +150,16 @@ pub struct Settings {
     /// 頁碼範圍，例如 `1-3,5`；空白表示全部。
     pub pages: String,
     pub widescreen: bool,
+    /// 用 Nano Banana 3 拆解圖層（只套用在物件版）。
+    #[cfg(feature = "cloud")]
+    pub nb3_enabled: bool,
+    #[cfg(feature = "cloud")]
+    pub nb3_mode: n2p_cloud::LayersMode,
+    #[cfg(feature = "cloud")]
+    pub gemini_api_key: String,
+    /// 使用者在同意畫面按下「同意並啟用」後取得；取消勾選時清掉。
+    #[cfg(feature = "cloud")]
+    pub consent: Option<n2p_cloud::Consent>,
 }
 
 impl Default for Settings {
@@ -158,7 +168,38 @@ impl Default for Settings {
             high_res_background: true,
             pages: String::new(),
             widescreen: false,
+            #[cfg(feature = "cloud")]
+            nb3_enabled: false,
+            #[cfg(feature = "cloud")]
+            nb3_mode: n2p_cloud::LayersMode::Standard,
+            #[cfg(feature = "cloud")]
+            gemini_api_key: String::new(),
+            #[cfg(feature = "cloud")]
+            consent: None,
         }
+    }
+}
+
+/// NB3 金鑰：去頭尾空白後不是空的，且不含空白與控制字元。
+#[cfg(feature = "cloud")]
+pub fn key_looks_valid(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty() && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+impl Settings {
+    /// 開啟 NB3 但還不能轉換的原因；可以轉換時回傳 `None`。沒有 cloud 的建置一律 `None`。
+    pub fn cloud_blocker(&self) -> Option<&'static str> {
+        #[cfg(feature = "cloud")]
+        if self.nb3_enabled {
+            if self.consent.is_none() {
+                return Some("請先閱讀並同意雲端模式的資料傳送說明。");
+            }
+            if !key_looks_valid(&self.gemini_api_key) {
+                return Some("請輸入 Gemini API Key。");
+            }
+        }
+        None
     }
 }
 
@@ -190,6 +231,23 @@ pub fn convert_options(
     } else {
         BackgroundResolution::PageSize
     };
+
+    // NB3 只套用在物件版：標準版沒有物件可拆
+    #[cfg(feature = "cloud")]
+    if variant == Variant::Objects && settings.nb3_enabled {
+        if let Some(reason) = settings.cloud_blocker() {
+            return Err(reason.into());
+        }
+        let (Some(consent), Some(cache_dir)) = (&settings.consent, n2p_cloud::default_cache_dir())
+        else {
+            return Err("找不到雲端快取資料夾。".into());
+        };
+        options.cloud_layers = Some(n2p_pipeline::CloudLayers {
+            config: n2p_cloud::LayersConfig::new(settings.nb3_mode, cache_dir, consent.clone()),
+            api_key: settings.gemini_api_key.trim().to_owned(),
+            text_model: n2p_cloud::DEFAULT_TEXT_MODEL.into(),
+        });
+    }
 
     Ok(options)
 }
@@ -364,6 +422,72 @@ mod tests {
             list,
             vec![PathBuf::from("/a/x.pdf"), PathBuf::from("/a/y.PDF")]
         );
+    }
+
+    /// 已同意、金鑰合格、開啟 NB3 的設定。
+    #[cfg(feature = "cloud")]
+    fn nb3_settings(name: &str) -> Settings {
+        let consent = n2p_cloud::ConsentRecord::at(temp_dir(name).join("cloud-consent.json"))
+            .grant()
+            .unwrap();
+        Settings {
+            nb3_enabled: true,
+            nb3_mode: n2p_cloud::LayersMode::Fine,
+            gemini_api_key: " AQ.test ".into(),
+            consent: Some(consent),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn nb3_applies_to_the_objects_variant_only() {
+        let settings = nb3_settings("nb3-objects");
+        let standard = convert_options(Variant::Standard, &settings, true).unwrap();
+        assert!(standard.cloud_layers.is_none());
+        let objects = convert_options(Variant::Objects, &settings, true).unwrap();
+        let layers = objects.cloud_layers.expect("物件版應帶 NB3 設定");
+        assert_eq!(layers.config.mode, n2p_cloud::LayersMode::Fine);
+        assert_eq!(layers.api_key, "AQ.test");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn nb3_without_consent_cannot_build_options() {
+        let settings = Settings {
+            consent: None,
+            ..nb3_settings("nb3-no-consent")
+        };
+        assert!(settings.cloud_blocker().is_some());
+        let error = convert_options(Variant::Objects, &settings, true).unwrap_err();
+        assert!(error.contains("同意"), "{error}");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn nb3_without_a_valid_key_is_reported() {
+        for key in ["", "a b"] {
+            let settings = Settings {
+                gemini_api_key: key.into(),
+                ..nb3_settings("nb3-bad-key")
+            };
+            let error = convert_options(Variant::Objects, &settings, true).unwrap_err();
+            assert!(error.contains("API Key"), "{key:?}：{error}");
+        }
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn nb3_off_never_sets_cloud_layers() {
+        let settings = Settings {
+            nb3_enabled: false,
+            ..nb3_settings("nb3-off")
+        };
+        for variant in [Variant::Standard, Variant::Objects] {
+            let options = convert_options(variant, &settings, true).unwrap();
+            assert!(options.cloud_layers.is_none());
+        }
+        assert_eq!(settings.cloud_blocker(), None);
     }
 
     #[test]
