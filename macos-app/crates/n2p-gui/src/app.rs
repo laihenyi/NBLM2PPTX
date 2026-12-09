@@ -52,7 +52,22 @@ pub struct App {
     events_rx: Receiver<Event>,
     message: Option<(Color32, String)>,
     debug: DebugHooks,
+    /// 雲端模式的同意畫面是否開著。
+    #[cfg(feature = "cloud")]
+    consent_dialog: bool,
 }
+
+/// 同意畫面的條目（規格 §6.2；改內容時要換 `n2p_cloud::CONSENT_MARKER` 的版本）。
+#[cfg(feature = "cloud")]
+const CONSENT_LINES: [&str; 6] = [
+    "送出什麼：所選 PDF 每一頁的畫面影像，以及拆解指令。",
+    "送給誰：Google Gemini API（generativelanguage.googleapis.com），使用你自己的 API Key，\
+     依你與 Google 之間的條款處理。",
+    "開發者不會收到這些資料；本 App 沒有自己的伺服器。",
+    "費用由你的 Google 帳號支付。逾時重試可能產生額外費用。",
+    "頁面影像與回傳的圖層會在本機暫存最多 7 天；可在「進階設定」按「清除雲端快取」立即刪除。",
+    "撤回：取消勾選即停止傳送；「刪除金鑰」會從本機移除金鑰。",
+];
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, debug: DebugHooks) -> Self {
@@ -76,10 +91,38 @@ impl App {
             events_rx,
             message: None,
             debug,
+            #[cfg(feature = "cloud")]
+            consent_dialog: false,
         };
         app.refresh_models();
+        // 雲端模式：有同意紀錄才勾選；金鑰從鑰匙圈讀（macOS 順便搬移舊的 cloud.json）
+        #[cfg(feature = "cloud")]
+        {
+            app.settings.consent =
+                n2p_cloud::ConsentRecord::default_location().and_then(|record| record.load());
+            app.settings.nb3_enabled = app.settings.consent.is_some();
+            if let Some(key) = n2p_cloud::load_saved_key() {
+                app.settings.gemini_api_key = key;
+            }
+        }
         let preset = app.debug.take_preset();
         DebugHooks::apply_settings(&preset, &mut app.settings);
+        #[cfg(feature = "cloud")]
+        {
+            if let Some(mode) = preset.nb3 {
+                app.settings.nb3_mode = mode;
+                if app.settings.consent.is_some() {
+                    app.settings.nb3_enabled = true;
+                } else {
+                    app.consent_dialog = true;
+                }
+            }
+            if preset.key_from_env
+                && let Ok(key) = std::env::var("GEMINI_API_KEY")
+            {
+                app.settings.gemini_api_key = key;
+            }
+        }
         model::add_pdfs(&mut app.pdfs, preset.pdfs);
         if let Some(mode) = preset.mode {
             app.mode = mode;
@@ -285,6 +328,11 @@ impl eframe::App for App {
             });
         });
 
+        #[cfg(feature = "cloud")]
+        if self.consent_dialog {
+            self.consent_modal(ctx);
+        }
+
         self.debug.tick(ctx, self.running);
         if self.debug.autofetch_due() && self.missing_models() {
             self.fetch(ctx);
@@ -482,6 +530,124 @@ impl App {
         }
     }
 
+    /// 進階設定裡的雲端模式區塊。
+    #[cfg(feature = "cloud")]
+    fn cloud_section(&mut self, ui: &mut egui::Ui) {
+        use n2p_cloud::LayersMode;
+        ui.add_space(6.0);
+        ui.label(RichText::new("雲端模式（選配，自備 Google Gemini API Key）").strong());
+        let mut checked = self.settings.nb3_enabled;
+        if ui
+            .checkbox(&mut checked, "用 Nano Banana 3 拆解圖層")
+            .changed()
+        {
+            if !checked {
+                // 取消勾選即撤回同意；下次勾選重新詢問
+                self.settings.nb3_enabled = false;
+                self.settings.consent = None;
+                if let Some(record) = n2p_cloud::ConsentRecord::default_location()
+                    && let Err(error) = record.revoke()
+                {
+                    self.message = Some((ERROR, format!("無法刪除同意紀錄：{error}")));
+                }
+            } else if self.settings.consent.is_some() {
+                self.settings.nb3_enabled = true;
+            } else {
+                // 維持未勾選，先讓使用者讀資料傳送說明
+                self.consent_dialog = true;
+            }
+        }
+        ui.indent("nb3-options", |ui| {
+            if self.settings.nb3_enabled {
+                ui.horizontal(|ui| {
+                    ui.label("API Key");
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.gemini_api_key)
+                            .password(true)
+                            .hint_text("貼上 Google AI Studio 的 API Key")
+                            .desired_width(240.0),
+                    );
+                    if response.lost_focus()
+                        && model::key_looks_valid(&self.settings.gemini_api_key)
+                        && let Err(error) = n2p_cloud::save_key(&self.settings.gemini_api_key)
+                    {
+                        self.message = Some((ERROR, format!("儲存金鑰失敗：{error}")));
+                    }
+                    if ui.button("刪除金鑰").clicked() {
+                        match n2p_cloud::clear_saved_key() {
+                            Ok(()) => self.settings.gemini_api_key.clear(),
+                            Err(error) => {
+                                self.message = Some((ERROR, format!("刪除金鑰失敗：{error}")));
+                            }
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("拆解細度");
+                    ui.radio_value(
+                        &mut self.settings.nb3_mode,
+                        LayersMode::Standard,
+                        "標準（約 US$0.5／頁）",
+                    );
+                    ui.radio_value(
+                        &mut self.settings.nb3_mode,
+                        LayersMode::Fine,
+                        "精細（約 US$0.6–1.0／頁）",
+                    );
+                });
+                if self.mode == OutputMode::Standard {
+                    ui.label(
+                        RichText::new("雲端模式只套用在物件版；目前的輸出版本不會送出任何頁面。")
+                            .color(WARN),
+                    );
+                }
+            }
+            ui.label(
+                RichText::new("⚠ 需要已開通計費的 Google 帳號；費用由你的帳號支付。")
+                    .weak()
+                    .size(12.0),
+            );
+        });
+    }
+
+    /// 雲端模式的同意畫面：按「同意並啟用」才寫入同意紀錄並勾選。
+    #[cfg(feature = "cloud")]
+    fn consent_modal(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new(egui::Id::new("nb3-consent")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading("雲端模式：資料傳送說明");
+            ui.add_space(6.0);
+            ui.label("啟用前請確認以下內容：");
+            ui.add_space(4.0);
+            for line in CONSENT_LINES {
+                ui.label(format!("• {line}"));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let agree = ui.button(RichText::new("同意並啟用").strong()).clicked();
+                let cancel = ui.button("取消").clicked();
+                (agree, cancel)
+            })
+            .inner
+        });
+        let (agree, cancel) = modal.inner;
+        if agree {
+            let granted = n2p_cloud::ConsentRecord::default_location()
+                .ok_or_else(|| "找不到設定資料夾".to_owned())
+                .and_then(|record| record.grant().map_err(|e| e.to_string()));
+            match granted {
+                Ok(consent) => {
+                    self.settings.consent = Some(consent);
+                    self.settings.nb3_enabled = true;
+                }
+                Err(error) => self.message = Some((ERROR, format!("無法記錄同意：{error}"))),
+            }
+            self.consent_dialog = false;
+        } else if cancel || modal.should_close() {
+            self.consent_dialog = false;
+        }
+    }
+
     fn advanced(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("進階設定")
             .default_open(self.advanced_open)
@@ -501,6 +667,8 @@ impl App {
                         );
                     });
                 });
+                #[cfg(feature = "cloud")]
+                ui.add_enabled_ui(!self.running, |ui| self.cloud_section(ui));
                 ui.add_space(6.0);
                 ui.label(RichText::new("模型").strong());
                 if let Some(error) = &self.models_error {
@@ -645,14 +813,24 @@ impl App {
             } else {
                 let count = self.pdfs.len() * self.mode.variants().len();
                 let label = format!("開始轉換（{count} 份）");
+                // 雲端模式只套用在物件版：只有要產生物件版時才擋
+                let blocker = self
+                    .mode
+                    .variants()
+                    .contains(&model::Variant::Objects)
+                    .then(|| self.settings.cloud_blocker())
+                    .flatten();
                 if ui
                     .add_enabled(
-                        count > 0 && !self.fetching && self.settings.cloud_blocker().is_none(),
+                        count > 0 && !self.fetching && blocker.is_none(),
                         egui::Button::new(RichText::new(label).strong()),
                     )
                     .clicked()
                 {
                     self.start(ctx);
+                }
+                if let Some(reason) = blocker {
+                    ui.label(RichText::new(reason).color(WARN));
                 }
             }
             ui.label(
