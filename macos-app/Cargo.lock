@@ -2404,6 +2404,7 @@ dependencies = [
  "n2p-core",
  "n2p-image",
  "n2p-vision",
+ "security-framework",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

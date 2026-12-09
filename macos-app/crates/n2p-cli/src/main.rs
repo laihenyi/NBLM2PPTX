@@ -175,7 +175,8 @@ struct ConvertArgs {
     #[arg(long)]
     cloud_inpaint: bool,
 
-    /// Gemini API key（未提供時自動讀取環境變數 `GEMINI_API_KEY` 或本機已儲存金鑰）
+    /// Gemini API key（不建議使用：金鑰會留在 shell 歷史與行程清單；`--cloud-layers` 不接受。
+    /// 未提供時讀取環境變數 `GEMINI_API_KEY` 或本機已儲存金鑰）
     #[arg(long, value_name = "KEY")]
     gemini_key: Option<String>,
 
@@ -250,6 +251,37 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+/// 金鑰來源依序：`--gemini-key`、環境變數 `GEMINI_API_KEY`、本機已儲存的金鑰。
+/// `for_layers`（`--cloud-layers`）不接受 `--gemini-key`；其他功能接受但會警告。
+fn resolve_key(
+    flag: Option<&str>,
+    env: Option<String>,
+    saved: impl FnOnce() -> Option<String>,
+    feature: &str,
+    for_layers: bool,
+) -> anyhow::Result<String> {
+    if let Some(key) = flag.map(str::trim).filter(|k| !k.is_empty()) {
+        if for_layers {
+            anyhow::bail!(
+                "`--cloud-layers` 不接受 `--gemini-key`：金鑰會留在 shell 歷史與行程清單。\
+                 請改用環境變數 GEMINI_API_KEY，或在 App 中存入金鑰。"
+            );
+        }
+        eprintln!(
+            "警告：`--gemini-key` 會讓金鑰留在 shell 歷史與行程清單，建議改用環境變數 GEMINI_API_KEY。"
+        );
+        return Ok(key.to_owned());
+    }
+    if let Some(key) = env.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        return Ok(key.to_owned());
+    }
+    saved().ok_or_else(|| {
+        anyhow::anyhow!(
+            "啟用 {feature} 需要金鑰：請設定環境變數 GEMINI_API_KEY，或在 App 中存入金鑰。"
+        )
+    })
+}
+
 fn models(args: ModelsArgs) -> anyhow::Result<()> {
     use n2p_image::models::ModelState;
     let entries = n2p_image::models::manifest().map_err(|e| anyhow::anyhow!(e))?;
@@ -320,22 +352,14 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         }
     };
 
-    // 金鑰來源依序：`--gemini-key`、環境變數 `GEMINI_API_KEY`、本機已儲存的金鑰
-    let gemini_key = |feature: &str| {
-        args.gemini_key
-            .clone()
-            .filter(|k| !k.trim().is_empty())
-            .or_else(|| {
-                std::env::var("GEMINI_API_KEY")
-                    .ok()
-                    .filter(|k| !k.trim().is_empty())
-            })
-            .or_else(n2p_cloud::load_saved_key)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "啟用 {feature} 需要 `--gemini-key <KEY>` 或設定環境變數 `GEMINI_API_KEY`"
-                )
-            })
+    let gemini_key = |feature: &str, for_layers: bool| {
+        resolve_key(
+            args.gemini_key.as_deref(),
+            std::env::var("GEMINI_API_KEY").ok(),
+            n2p_cloud::load_saved_key,
+            feature,
+            for_layers,
+        )
     };
     let text_model = match args.gemini_model.trim() {
         "" => n2p_cloud::DEFAULT_TEXT_MODEL.to_owned(),
@@ -344,7 +368,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
 
     let cloud = if args.cloud_refine || args.cloud_inpaint {
         let mut cfg =
-            n2p_cloud::CloudConfig::new(gemini_key("`--cloud-refine` / `--cloud-inpaint`")?);
+            n2p_cloud::CloudConfig::new(gemini_key("`--cloud-refine` / `--cloud-inpaint`", false)?);
         cfg.text_model = text_model.clone();
         cfg.use_generative_inpaint = args.cloud_inpaint;
         Some(cfg)
@@ -366,7 +390,7 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
                 cache_dir: n2p_cloud::default_cache_dir()
                     .ok_or_else(|| anyhow::anyhow!("找不到雲端快取資料夾（HOME 未設定）"))?,
             },
-            api_key: gemini_key("`--cloud-layers`")?,
+            api_key: gemini_key("`--cloud-layers`", true)?,
             text_model: text_model.clone(),
         }),
     };
@@ -572,4 +596,34 @@ fn vision_config(langs: &str) -> anyhow::Result<VisionConfig> {
         languages,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_refuse_the_key_flag() {
+        let error = resolve_key(Some("k"), None, || None, "`--cloud-layers`", true).unwrap_err();
+        assert!(error.to_string().contains("GEMINI_API_KEY"), "{error}");
+    }
+
+    #[test]
+    fn env_key_wins_over_saved_key() {
+        let key = resolve_key(
+            None,
+            Some("e".into()),
+            || panic!("有環境變數時不應讀取已存的金鑰"),
+            "`--cloud-layers`",
+            true,
+        )
+        .unwrap();
+        assert_eq!(key, "e");
+    }
+
+    #[test]
+    fn missing_key_message_does_not_recommend_the_flag() {
+        let error = resolve_key(None, None, || None, "`--cloud-refine`", false).unwrap_err();
+        assert!(!error.to_string().contains("--gemini-key"), "{error}");
+    }
 }

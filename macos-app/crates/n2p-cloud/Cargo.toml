@@ -14,3 +14,6 @@ image.workspace = true
 n2p-core = { path = "../n2p-core" }
 n2p-vision = { path = "../n2p-vision" }
 n2p-image = { path = "../n2p-image" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"

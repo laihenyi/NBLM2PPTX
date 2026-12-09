@@ -15,14 +15,18 @@ pub use n2p_core::b64;
 pub mod config;
 mod http;
 pub mod inpaint;
+pub mod keystore;
 pub mod layers;
 pub mod refine;
 
-pub use config::{
-    CloudConfig, DEFAULT_IMAGE_MODEL, DEFAULT_TEXT_MODEL, clear_saved_key, config_path,
-    load_saved_key, save_key,
-};
+pub use config::{CloudConfig, DEFAULT_IMAGE_MODEL, DEFAULT_TEXT_MODEL, config_path};
 pub use inpaint::inpaint_masked_regions_with_gemini;
+#[cfg(target_os = "macos")]
+pub use keystore::KeychainStore;
+pub use keystore::{
+    FileStore, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, SecretStore, clear_saved_key, load_saved_key,
+    migrate_legacy, save_key,
+};
 pub use layers::{
     Cache, CurlTransport, Inventory, LayersConfig, LayersError, LayersMode, LayersResult,
     NB3_MODEL, NB3_POLICY, RequestPolicy, SPILL_SUBDIR, Transport, TransportError, Usage,
@@ -69,6 +73,9 @@ pub enum Error {
 
     #[error("Gemini 回應格式不符合預期：{0}")]
     InvalidResponse(String),
+
+    #[error("鑰匙圈操作失敗：{0}")]
+    Keychain(String),
 
     #[error("影像與遮罩尺寸不符：預期 {expected:?}，實際 {actual:?}")]
     DimensionMismatch {
