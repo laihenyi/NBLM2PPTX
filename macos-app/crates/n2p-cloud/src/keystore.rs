@@ -204,9 +204,47 @@ pub fn migrate_legacy(legacy: &dyn SecretStore, target: &dyn SecretStore) -> Res
     let Some(key) = legacy.get()? else {
         return Ok(false);
     };
+    if target.get()?.is_some() {
+        // 鑰匙圈已有金鑰（上次搬移後刪舊檔失敗，之後又存了新的）：舊檔已過時，不覆寫
+        legacy.delete()?;
+        return Ok(false);
+    }
     target.set(&key)?;
     legacy.delete()?;
     Ok(true)
+}
+
+/// 先把 `legacy` 的金鑰搬進 `target`，再讀取 `target`。搬移失敗時在 stderr 警告：
+/// `target` 已有金鑰就用它（較新），否則沿用舊檔的金鑰，下次啟動再搬。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn load_from(legacy: &dyn SecretStore, target: &dyn SecretStore) -> Option<String> {
+    if let Err(error) = migrate_legacy(legacy, target) {
+        eprintln!("  ! 無法把金鑰搬進鑰匙圈，暫時沿用舊設定檔：{error}");
+        return target
+            .get()
+            .ok()
+            .flatten()
+            .or_else(|| legacy.get().ok().flatten());
+    }
+    match target.get() {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("  ! 無法讀取已儲存的金鑰：{error}");
+            None
+        }
+    }
+}
+
+/// 刪除每一份金鑰；全部都試過，回報第一個錯誤。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn clear_all(stores: &[&dyn SecretStore]) -> Result<()> {
+    let mut first = None;
+    for store in stores {
+        if let Err(error) = store.delete() {
+            first.get_or_insert(error);
+        }
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// App 使用的金鑰存放處：macOS 是鑰匙圈，其他平台是設定檔。
@@ -228,11 +266,7 @@ fn app_store() -> Result<FileStore> {
 pub fn load_saved_key() -> Option<String> {
     #[cfg(target_os = "macos")]
     if let Some(path) = config_path() {
-        let legacy = FileStore::new(path);
-        if let Err(error) = migrate_legacy(&legacy, &KeychainStore::app()) {
-            eprintln!("  ! 無法把金鑰搬進鑰匙圈，暫時沿用舊設定檔：{error}");
-            return legacy.get().ok().flatten();
-        }
+        return load_from(&FileStore::new(path), &KeychainStore::app());
     }
     match app_store().and_then(|store| store.get()) {
         Ok(key) => key,
@@ -248,8 +282,12 @@ pub fn save_key(key: &str) -> Result<()> {
     app_store()?.set(key)
 }
 
-/// 刪除已儲存的 Gemini API key（沒有存過也視為成功）。
+/// 刪除已儲存的 Gemini API key（沒有存過也視為成功）。macOS 也刪掉沒搬成功的舊設定檔。
 pub fn clear_saved_key() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(path) = config_path() {
+        return clear_all(&[&KeychainStore::app(), &FileStore::new(path)]);
+    }
     app_store()?.delete()
 }
 
@@ -321,6 +359,65 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(store.get().unwrap(), None);
         store.delete().unwrap();
+    }
+
+    /// 讀得到金鑰、但刪不掉（模擬舊檔刪除失敗）。
+    struct UndeletableStore(String);
+
+    impl SecretStore for UndeletableStore {
+        fn get(&self) -> Result<Option<String>> {
+            Ok(Some(self.0.clone()))
+        }
+        fn set(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> Result<()> {
+            Err(Error::Io(std::io::Error::other("測試：無法刪除")))
+        }
+    }
+
+    #[test]
+    fn migration_keeps_a_newer_key_already_in_the_keychain() {
+        let path = temp_path("migrate-newer");
+        let legacy = FileStore::new(&path);
+        legacy.set("AQ.old-key").unwrap();
+        let target = MemStore::default();
+        target.set("AQ.new-key").unwrap();
+        assert!(!migrate_legacy(&legacy, &target).unwrap());
+        assert_eq!(target.get().unwrap().as_deref(), Some("AQ.new-key"));
+        assert!(!path.exists(), "舊檔的金鑰已過時，應刪掉");
+    }
+
+    #[test]
+    fn load_prefers_the_keychain_when_the_legacy_file_cannot_be_removed() {
+        let legacy = UndeletableStore("AQ.old-key".into());
+        let target = MemStore::default();
+        target.set("AQ.new-key").unwrap();
+        assert_eq!(load_from(&legacy, &target).as_deref(), Some("AQ.new-key"));
+    }
+
+    #[test]
+    fn load_falls_back_to_the_legacy_key_when_the_keychain_refuses() {
+        let path = temp_path("load-fallback");
+        let legacy = FileStore::new(&path);
+        legacy.set("AQ.legacy-key").unwrap();
+        assert_eq!(
+            load_from(&legacy, &FailStore).as_deref(),
+            Some("AQ.legacy-key")
+        );
+        assert!(path.exists(), "搬移失敗時保留舊檔，下次再試");
+    }
+
+    #[test]
+    fn clearing_removes_every_copy() {
+        let path = temp_path("clear-all");
+        let legacy = FileStore::new(&path);
+        legacy.set("AQ.legacy-key").unwrap();
+        let keychain = MemStore::default();
+        keychain.set("AQ.new-key").unwrap();
+        clear_all(&[&keychain as &dyn SecretStore, &legacy]).unwrap();
+        assert_eq!(keychain.get().unwrap(), None);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -54,7 +54,10 @@
 //!     dir.join("cache"),
 //!     consent,
 //! );
-//! let _transport = n2p_cloud::CurlTransport::new(config.consent());
+//! let _transport = n2p_cloud::CurlTransport::new(
+//!     config.consent(),
+//!     config.cache_dir.join(n2p_cloud::SPILL_SUBDIR),
+//! );
 //! record.revoke().unwrap();
 //! # let _ = std::fs::remove_dir_all(&dir);
 //! ```

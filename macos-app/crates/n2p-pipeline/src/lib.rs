@@ -56,6 +56,25 @@ pub enum Error {
 
     #[error("已取消")]
     Cancelled,
+
+    /// 取消時已有收到回應（已計費）的 NB3 呼叫；內容是花費說明。
+    #[error("已取消；{0}")]
+    CancelledAfterSpend(String),
+}
+
+impl Error {
+    /// 使用者取消（不論取消前有沒有花費）。
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Error::Cancelled | Error::CancelledAfterSpend(_))
+    }
+
+    /// 取消前已發生的 NB3 花費說明。
+    pub fn spend_note(&self) -> Option<&str> {
+        match self {
+            Error::CancelledAfterSpend(note) => Some(note),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -224,7 +243,10 @@ pub fn convert_with_progress(
             out_path,
             options,
             progress,
-            &n2p_cloud::CurlTransport::new(layers.config.consent()),
+            &n2p_cloud::CurlTransport::new(
+                layers.config.consent(),
+                layers.config.cache_dir.join(n2p_cloud::SPILL_SUBDIR),
+            ),
         ),
         None => convert_with_transport(pdf_path, out_path, options, progress, &Offline),
     };
@@ -314,7 +336,9 @@ pub(crate) fn convert_with_transport(
                 .copied()
                 .filter(|p| *p >= 1 && *p <= total)
                 .collect();
+            // 重複的頁碼只轉一次（NB3 也只送一次）
             kept.sort_unstable();
+            kept.dedup();
             if kept.is_empty() {
                 return Err(Error::Config(format!("指定的頁碼都不在 1..={total} 之內")));
             }
@@ -394,9 +418,19 @@ pub(crate) fn convert_with_transport(
         _ => None,
     };
 
+    // 之後取消時要回報 NB3 已發生的花費
+    #[cfg(feature = "cloud")]
+    let spent = cloud_fetched
+        .as_ref()
+        .and_then(|f| cloud_layers::spend_note(&f.usage, &f.prescan_usage));
+    #[cfg(feature = "cloud")]
+    let cancelled = || cloud_layers::cancelled_error(spent.clone());
+    #[cfg(not(feature = "cloud"))]
+    let cancelled = || Error::Cancelled;
+
     // ── 2. 版面 ───────────────────────────────────────────────────────────
     if !progress(Progress::Layout) {
-        return Err(Error::Cancelled);
+        return Err(cancelled());
     }
     let (layout_name, layouts) =
         resolve_layout(options, &images, &page_sizes_pt, &selected, total)?;
@@ -457,11 +491,11 @@ pub(crate) fn convert_with_transport(
         })
     })
     .map_err(|e| match e {
-        n2p_build::Error::Cancelled => Error::Cancelled,
+        n2p_build::Error::Cancelled => cancelled(),
         other => Error::Build(other),
     })?;
     if !progress(Progress::Save) {
-        return Err(Error::Cancelled);
+        return Err(cancelled());
     }
     deck.save(out_path)?;
 
@@ -1053,6 +1087,56 @@ mod tests {
         };
         let error = convert(&example_pdf(), &temp_out("x.pptx"), &options).unwrap_err();
         assert!(error.to_string().contains("DPI"));
+    }
+
+    #[test]
+    fn duplicate_pages_are_converted_once() {
+        let options = ConvertOptions {
+            layout: LayoutSource::None,
+            inpaint: false,
+            pages: Some(vec![2, 1, 2]),
+            ..Default::default()
+        };
+        let report = convert(&example_pdf(), &temp_out("dedup.pptx"), &options).unwrap();
+        assert_eq!(report.pages, 2);
+    }
+
+    #[test]
+    fn plain_cancel_has_no_spend_note() {
+        assert!(Error::Cancelled.is_cancelled());
+        assert_eq!(Error::Cancelled.spend_note(), None);
+        assert!(!Error::Config("x".into()).is_cancelled());
+    }
+
+    /// NB3 已計費後在版面、組頁或寫檔時取消：錯誤帶著花費，且不寫出檔案。
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn cancelling_after_nb3_spend_reports_it() {
+        use cloud_layers::tests::{FakeTransport, background_only_svg, nb3_response};
+        for stop_at in [
+            Progress::Layout,
+            Progress::Build { page: 1, total: 2 },
+            Progress::Save,
+        ] {
+            let svg = background_only_svg();
+            let t = FakeTransport::new(move |_, _| Ok(nb3_response(Some(&svg))));
+            let out = temp_out("layers-cancel-spend.pptx");
+            let _ = std::fs::remove_file(&out);
+            let error = convert_with_transport(
+                &example_pdf(),
+                &out,
+                &layers_options("cancel-spend"),
+                &mut |p| p != stop_at,
+                &t,
+            )
+            .unwrap_err();
+            assert!(error.is_cancelled(), "{stop_at:?}：{error}");
+            assert!(
+                error.spend_note().is_some_and(|n| n.contains("US$")),
+                "{stop_at:?}：{error}"
+            );
+            assert!(!out.exists(), "{stop_at:?}：取消後不該寫出檔案");
+        }
     }
 
     #[test]

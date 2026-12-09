@@ -65,7 +65,12 @@ pub(crate) struct PrivateTempFile {
 impl PrivateTempFile {
     /// 在系統暫存目錄建立獨佔且權限為 `0o600` 的檔案並寫入內容。
     pub(crate) fn create_with_bytes(prefix: &str, bytes: &[u8]) -> Result<Self> {
-        let dir = std::env::temp_dir();
+        Self::create_in(&std::env::temp_dir(), prefix, bytes)
+    }
+
+    /// 在 `dir`（不存在時建立）建立獨佔且權限為 `0o600` 的檔案並寫入內容。
+    pub(crate) fn create_in(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<Self> {
+        fs::create_dir_all(dir)?;
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -195,6 +200,7 @@ pub(crate) fn post_once(
     body: &Value,
     policy: &crate::layers::RequestPolicy,
     stop: Option<&AtomicBool>,
+    temp_dir: &Path,
 ) -> std::result::Result<Vec<u8>, crate::layers::TransportError> {
     use crate::layers::TransportError;
     let io = |error: Error| TransportError::Io(redact_secret(&error.to_string(), api_key));
@@ -202,8 +208,8 @@ pub(crate) fn post_once(
     let url = format!("{GEMINI_API_BASE}/{model}:generateContent");
     let cfg_text = format_curl_config(api_key).map_err(io)?;
     let body_bytes = serde_json::to_vec(body).map_err(|e| io(Error::Json(e)))?;
-    let req_file = PrivateTempFile::create_with_bytes("req", &body_bytes).map_err(io)?;
-    let resp_file = PrivateTempFile::create_with_bytes("resp", &[]).map_err(io)?;
+    let req_file = PrivateTempFile::create_in(temp_dir, "req", &body_bytes).map_err(io)?;
+    let resp_file = PrivateTempFile::create_in(temp_dir, "resp", &[]).map_err(io)?;
     if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
         return Err(TransportError::Cancelled);
     }
@@ -513,6 +519,25 @@ mod tests {
         let cfg = format_curl_config(r#"key\"with\slash"#).unwrap();
         assert!(cfg.contains("header = \"x-goog-api-key: key\\\\\\\"with\\\\slash\""));
         assert!(cfg.contains("header = \"Content-Type: application/json\""));
+    }
+
+    #[test]
+    fn temp_file_can_live_in_a_given_dir() {
+        let dir = std::env::temp_dir()
+            .join(format!("n2p-http-create-in-{}", std::process::id()))
+            .join("spill");
+        let _ = fs::remove_dir_all(&dir);
+        let file = PrivateTempFile::create_in(&dir, "req", b"body").unwrap();
+        assert_eq!(file.path().parent(), Some(dir.as_path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(file.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let path = file.path().to_path_buf();
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]

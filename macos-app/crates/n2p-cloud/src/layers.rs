@@ -133,12 +133,16 @@ pub trait Transport: Sync {
 /// 透過系統 curl 送出請求（金鑰經 stdin 傳給 curl，不出現在命令列）。必須持有 [`Consent`]。
 pub struct CurlTransport {
     _consent: Consent,
+    /// 請求與回應暫存檔（頁面影像、回傳圖層）放這裡；NB3 用快取的 `spill/`，
+    /// 強制結束時留下的檔案由快取清理一併刪除。
+    temp_dir: PathBuf,
 }
 
 impl CurlTransport {
-    pub fn new(consent: &Consent) -> Self {
+    pub fn new(consent: &Consent, temp_dir: impl Into<PathBuf>) -> Self {
         Self {
             _consent: consent.clone(),
+            temp_dir: temp_dir.into(),
         }
     }
 }
@@ -151,7 +155,7 @@ impl Transport for CurlTransport {
         body: &Value,
         policy: &RequestPolicy,
     ) -> Result<Vec<u8>, TransportError> {
-        crate::http::post_once(model, api_key, body, policy, None)
+        crate::http::post_once(model, api_key, body, policy, None, &self.temp_dir)
     }
 
     fn post_cancellable(
@@ -162,7 +166,7 @@ impl Transport for CurlTransport {
         policy: &RequestPolicy,
         stop: &AtomicBool,
     ) -> Result<Vec<u8>, TransportError> {
-        crate::http::post_once(model, api_key, body, policy, Some(stop))
+        crate::http::post_once(model, api_key, body, policy, Some(stop), &self.temp_dir)
     }
 }
 
@@ -511,7 +515,9 @@ fn parse_inventory(resp: &Value) -> Option<Vec<String>> {
 pub const SPILL_SUBDIR: &str = "spill";
 
 /// 刪除 `dir` 底下修改時間不晚於 `cutoff` 的子資料夾。`dir` 不存在時回傳 0。
-fn purge_folders(dir: &std::path::Path, cutoff: SystemTime) -> io::Result<usize> {
+/// 清掉 `spill/` 裡過期的項目：每次轉換的場景資料夾，以及請求／回應暫存檔
+/// （強制結束時留下的）。
+fn purge_spill(dir: &std::path::Path, cutoff: SystemTime) -> io::Result<usize> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -521,10 +527,15 @@ fn purge_folders(dir: &std::path::Path, cutoff: SystemTime) -> io::Result<usize>
     for entry in entries {
         let entry = entry?;
         let metadata = entry.metadata()?;
-        if metadata.is_dir() && metadata.modified()? <= cutoff {
-            fs::remove_dir_all(entry.path())?;
-            removed += 1;
+        if metadata.modified()? > cutoff {
+            continue;
         }
+        if metadata.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+        removed += 1;
     }
     Ok(removed)
 }
@@ -619,7 +630,7 @@ impl Cache {
                 removed += 1;
             }
         }
-        Ok(removed + purge_folders(&self.dir.join(SPILL_SUBDIR), cutoff)?)
+        Ok(removed + purge_spill(&self.dir.join(SPILL_SUBDIR), cutoff)?)
     }
 }
 
@@ -964,6 +975,23 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    /// 強制結束時留下的請求／回應暫存檔（頁面影像、回傳圖層）也要能清掉。
+    #[test]
+    fn purge_also_removes_leftover_request_files() {
+        let cfg = temp_cfg("purge-req", LayersMode::Standard);
+        let spill = cfg.cache_dir.join(SPILL_SUBDIR);
+        fs::create_dir_all(&spill).unwrap();
+        let leftover = spill.join("n2p-cloud-req-1-2-3.tmp");
+        fs::write(&leftover, b"page").unwrap();
+        let cache = Cache::new(&cfg.cache_dir);
+        assert_eq!(
+            cache.purge_older_than(Duration::from_secs(3600)).unwrap(),
+            0
+        );
+        assert_eq!(cache.purge_older_than(Duration::ZERO).unwrap(), 1);
+        assert!(!leftover.exists());
+    }
+
     #[test]
     fn usage_cost_matches_formula() {
         let resp: Value = serde_json::from_slice(&response(Some(2), 4)).unwrap();
@@ -1050,7 +1078,7 @@ mod tests {
     fn live_invalid_key_is_fatal() {
         let fake = "AQ.invalid-key-for-n2p-test";
         let cfg = temp_cfg("live", LayersMode::Standard);
-        let transport = CurlTransport::new(cfg.consent());
+        let transport = CurlTransport::new(cfg.consent(), cfg.cache_dir.join(SPILL_SUBDIR));
         let err = fetch_layers(&transport, fake, &cfg, b"not-a-png", None).unwrap_err();
         let LayersError::Fatal(msg) = err else {
             panic!("應為 Fatal：{err:?}")

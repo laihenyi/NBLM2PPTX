@@ -53,7 +53,15 @@ pub(crate) struct Fetched {
 }
 
 /// 中止時告訴使用者已花多少（其他頁的回應已經計費）。沒有任何用量時回傳 `None`。
-fn spend_note(usage: &Usage, prescan: &Usage) -> Option<String> {
+/// 取消的錯誤：取消前已有計費的回應時附上花費。
+pub(crate) fn cancelled_error(spent: Option<String>) -> Error {
+    match spent {
+        Some(note) => Error::CancelledAfterSpend(note),
+        None => Error::Cancelled,
+    }
+}
+
+pub(crate) fn spend_note(usage: &Usage, prescan: &Usage) -> Option<String> {
     let zero = Usage::default();
     if *usage == zero && *prescan == zero {
         return None;
@@ -132,8 +140,15 @@ impl Transport for Stoppable<'_> {
             .post_cancellable(model, api_key, body, policy, self.kill)
     }
 
+    /// 分段等待（429 之後要等 30 秒）：`stop` 設下後立即返回，重試會被 `post` 擋下。
     fn sleep(&self, duration: std::time::Duration) {
-        self.inner.sleep(duration);
+        const SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+        let mut left = duration;
+        while !left.is_zero() && !self.stop.load(Ordering::SeqCst) {
+            let step = left.min(SLICE);
+            self.inner.sleep(step);
+            left -= step;
+        }
     }
 }
 
@@ -332,10 +347,7 @@ pub(crate) fn fetch_scenes(
         return Err(Error::Config(format!("NB3 雲端拆圖層：{message}")));
     }
     if cancelled {
-        if let Some(note) = spent {
-            eprintln!("  ! 已取消雲端拆圖層；{note}");
-        }
-        return Err(Error::Cancelled);
+        return Err(cancelled_error(spent));
     }
     Ok(Fetched {
         scenes,
@@ -543,8 +555,9 @@ pub(crate) mod tests {
             seen.push(p);
             false
         });
+        // 進行中的頁已收到回應（已計費）：取消結果帶著花費
         assert!(
-            matches!(result, Err(Error::Cancelled)),
+            result.as_ref().is_err_and(Error::is_cancelled),
             "{:?}",
             result.err()
         );
@@ -752,6 +765,71 @@ pub(crate) mod tests {
             started.elapsed()
         );
         assert_eq!(t.killed.load(Ordering::SeqCst), 3);
+    }
+
+    /// 一律回 429 的傳輸；`sleep` 用預設的真實等待（30 秒）。
+    struct RateLimited;
+
+    impl Transport for RateLimited {
+        fn post(
+            &self,
+            _model: &str,
+            _api_key: &str,
+            _body: &Value,
+            _policy: &RequestPolicy,
+        ) -> std::result::Result<Vec<u8>, TransportError> {
+            Err(TransportError::Status(429, "quota".into()))
+        }
+    }
+
+    /// 429 之後的 30 秒等待也要能取消，不必等滿。
+    #[test]
+    fn cancel_during_rate_limit_wait_returns_promptly() {
+        let layers = cloud_layers("cancel-429", LayersMode::Standard);
+        let started = std::time::Instant::now();
+        let result = fetch_scenes(
+            &RateLimited,
+            &layers,
+            &pages(1),
+            &[None],
+            &spill(),
+            &mut |p| p != Progress::Heartbeat || started.elapsed() < Duration::from_millis(300),
+        );
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "{:?}",
+            result.err()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 已收到（已計費）的回應之後才取消：取消結果要帶著花費。
+    #[test]
+    fn cancel_after_a_billed_page_reports_the_spend() {
+        let svg = background_only_svg();
+        let t = FakeTransport::new(move |_, _| Ok(nb3_response(Some(&svg))));
+        let layers = cloud_layers("cancel-spend", LayersMode::Standard);
+        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &spill(), &mut |p| {
+            !matches!(
+                p,
+                Progress::Layers {
+                    state: LayersState::Done,
+                    ..
+                }
+            )
+        });
+        let Err(error) = result else {
+            panic!("應取消")
+        };
+        assert!(error.is_cancelled(), "{error}");
+        assert!(
+            error.spend_note().is_some_and(|n| n.contains("US$")),
+            "{error}"
+        );
     }
 
     #[test]
