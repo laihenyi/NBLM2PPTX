@@ -4,7 +4,7 @@
 #   ./scripts/package-macos-app.sh                  # ad-hoc 簽章，本機使用
 #   ./scripts/package-macos-app.sh --developer-id   # Developer ID + Hardened Runtime
 #   ./scripts/notarize-macos.sh                     # 接著公證並釘上票證
-#   ./scripts/package-macos-app.sh --app-store      # Mac App Store：沙盒 + profile → dist/NBLM2PPTX.pkg
+#   ./scripts/package-macos-app.sh --app-store      # Mac App Store：沙盒 + profile → 只寫出 dist/NBLM2PPTX.pkg
 #   ./scripts/package-macos-app.sh --sandbox-test   # 沙盒版本機實測（開發憑證，不需 profile，不產 pkg）
 #
 # 模型不包進 app：第一次使用時由介面下載到 ~/Library/Caches/n2p/（沙盒版落在容器內）。
@@ -49,7 +49,8 @@ Usage: package-macos-app.sh [--skip-build] [--zip] [--developer-id | --app-store
   --app-store     cargo feature appstore、App Sandbox、嵌入
                   macos/n2p-appstore.provisionprofile，以 APPSTORE_APP_IDENTITY 簽 app、
                   APPSTORE_INSTALLER_IDENTITY 簽 dist/$APP_NAME.pkg；
-                  CFBundleVersion 取自 macos/appstore-build-number
+                  CFBundleVersion 取自 macos/appstore-build-number；.app 只在暫存目錄組裝，
+                  不寫入 dist/（上架簽章的 app 本機無法開啟）
   --sandbox-test  沙盒行為同 --app-store，但編譯 feature sandbox-test（保留 N2P_*
                   除錯掛鉤以便自動化實測），改用 SANDBOX_TEST_IDENTITY 簽章、去掉需要
                   profile 的 application-identifier／team-identifier；只能本機 open，不能上傳
@@ -71,6 +72,10 @@ done
 
 if (( DEVELOPER_ID + APP_STORE + SANDBOX_TEST > 1 )); then
   echo "--developer-id、--app-store、--sandbox-test 是不同產物，只能選一個" >&2
+  exit 2
+fi
+if (( APP_STORE && ZIP )); then
+  echo "--app-store 只產 pkg，不能配 --zip（上架簽章的 app 本機無法開啟）" >&2
   exit 2
 fi
 SANDBOXED=$(( APP_STORE + SANDBOX_TEST ))
@@ -122,6 +127,15 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 fi
 [[ -x "$BIN" ]] || { echo "找不到 $BIN" >&2; exit 1; }
 
+mkdir -p "$DIST"
+if [[ "$APP_STORE" -eq 1 ]]; then
+  # 上架版 .app 用 3rd Party Mac Developer 憑證與正式 profile 簽章，任何 Mac 都無法直接開啟
+  # （AMFI -413 No matching profile found）。只在暫存目錄組裝、打包後刪除：放在 dist/ 會被
+  # 「應用程式」與 Spotlight 登記成可點的 App，也會蓋掉可執行的 dist/NBLM2PPTX.app。
+  STAGE="$(mktemp -d -t n2p-appstore)"
+  trap 'rm -rf "$STAGE"' EXIT
+  APP="$STAGE/$APP_NAME.app"
+fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # 先 strip 再簽章：簽章後再改動執行檔會使簽章失效。
@@ -183,4 +197,6 @@ if [[ "$ZIP" -eq 1 ]]; then
   echo "寫出 $DIST/$APP_NAME.app.zip"
 fi
 
-echo "${APP}（${BUNDLE_ID}，版本 ${VERSION}，build ${BUILD}）"
+OUT="$APP"
+[[ "$APP_STORE" -eq 0 ]] || OUT="$PKG"
+echo "${OUT}（${BUNDLE_ID}，版本 ${VERSION}，build ${BUILD}）"

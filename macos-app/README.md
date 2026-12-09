@@ -55,7 +55,7 @@ GUI 的預設等於 `--high-res-background`（可在「進階設定」關閉）�
 ./scripts/package-macos-app.sh --zip                 # ad-hoc 簽章，只適合本機
 ./scripts/package-macos-app.sh --developer-id        # Developer ID + Hardened Runtime
 ./scripts/notarize-macos.sh                          # 公證、釘上票證，寫出 dist/NBLM2PPTX-notarized.zip
-./scripts/package-macos-app.sh --app-store           # Mac App Store 版（沙盒），寫出 dist/NBLM2PPTX.pkg
+./scripts/package-macos-app.sh --app-store           # Mac App Store 版（沙盒），只寫出 dist/NBLM2PPTX.pkg
 ```
 
 - 產物：`dist/NBLM2PPTX.app`（bundle id `com.yikai.nblm2pptx`；0.1.1 以前是 NotebookLM2PPT.app／
