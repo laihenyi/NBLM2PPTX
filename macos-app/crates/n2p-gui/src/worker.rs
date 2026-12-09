@@ -70,6 +70,11 @@ pub fn spawn(
     });
 }
 
+/// 心跳只用來回報是否取消，不轉送給介面。
+fn forwarded(progress: Progress) -> bool {
+    progress != Progress::Heartbeat
+}
+
 fn run(
     job: &Job,
     options: &ConvertOptions,
@@ -80,7 +85,9 @@ fn run(
     let partial = partial_path(&job.out);
     let result =
         n2p_pipeline::convert_with_progress(&job.pdf, &partial, options, &mut |progress| {
-            report_progress(progress);
+            if forwarded(progress) {
+                report_progress(progress);
+            }
             !cancel.load(Ordering::Relaxed)
         });
     match result {
@@ -119,4 +126,16 @@ pub fn fetch_models(events: Sender<Event>, wake: impl Fn() + Send + 'static) {
         let _ = events.send(Event::Fetched(result));
         wake();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeats_are_not_forwarded() {
+        assert!(!forwarded(Progress::Heartbeat));
+        assert!(forwarded(Progress::Layout));
+        assert!(forwarded(Progress::Build { page: 0, total: 1 }));
+    }
 }

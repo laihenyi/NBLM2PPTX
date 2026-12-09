@@ -1,13 +1,15 @@
 //! NB3 雲端拆圖層：逐頁上傳 NB3，最多 3 頁同時進行。
 //!
 //! - 任一頁 [`LayersError::Fatal`]（金鑰錯等）：不再取新頁，回傳 [`Error::Config`]。
-//! - 使用者取消（進度回呼回傳 `false`）：不再取新頁，等進行中的請求結束後回傳
-//!   [`Error::Cancelled`]；已收到的回應留在快取，重跑時不重送。
+//!   其他頁進行中的請求可能已計費，讓它們做完並寫入快取，重跑時不重送。
+//! - 使用者取消（任何進度回呼，含 [`Progress::Heartbeat`]，回傳 `false`）：不再取新頁，
+//!   並終止進行中的請求，回傳 [`Error::Cancelled`]；已收到的回應留在快取，重跑時不重送。
 //! - [`LayersError::Failed`] 或 SVG 解析失敗：該頁退回本機流程並記錄原因。
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use n2p_cloud::{LayersError, LayersMode, Transport, Usage};
 use n2p_core::RgbImage;
@@ -17,6 +19,9 @@ use crate::{Error, LayersState, Progress, Result, SceneSlot};
 
 /// 同時進行的請求數。
 const WORKERS: usize = 3;
+
+/// 等待回應時，多久沒有事件就送一次 [`Progress::Heartbeat`]。
+const HEARTBEAT: Duration = Duration::from_millis(250);
 
 /// 上傳影像的寬（像素）。較寬的頁面等比縮小；較窄的不放大。
 pub(crate) const UPLOAD_WIDTH: u32 = 1920;
@@ -104,10 +109,12 @@ enum Event {
     Finished(usize, PageResult, Usage),
 }
 
-/// 停止旗標設下後拒絕送出新請求的傳輸（重試與預掃後的 NB3 請求都會擋下）。
+/// `stop` 設下後拒絕送出新請求（重試與預掃後的 NB3 請求都會擋下）；
+/// `kill` 設下後終止進行中的請求。
 struct Stoppable<'a> {
     inner: &'a dyn Transport,
     stop: &'a AtomicBool,
+    kill: &'a AtomicBool,
 }
 
 impl Transport for Stoppable<'_> {
@@ -121,7 +128,8 @@ impl Transport for Stoppable<'_> {
         if self.stop.load(Ordering::SeqCst) {
             return Err(n2p_cloud::TransportError::Cancelled);
         }
-        self.inner.post(model, api_key, body, policy)
+        self.inner
+            .post_cancellable(model, api_key, body, policy, self.kill)
     }
 
     fn sleep(&self, duration: std::time::Duration) {
@@ -129,15 +137,20 @@ impl Transport for Stoppable<'_> {
     }
 }
 
-/// 送出一頁：精細模式先預掃元素清單；SVG 解析失敗也算退回。`stop` 設下後不再送出新請求。
-/// 回傳結果與預掃用量。
+/// 送出一頁：精細模式先預掃元素清單；SVG 解析失敗也算退回。`stop` 設下後不再送出新請求，
+/// `kill` 設下後終止進行中的請求。回傳結果與預掃用量。
 fn fetch_page(
     t: &dyn Transport,
     stop: &AtomicBool,
+    kill: &AtomicBool,
     layers: &CloudLayers,
     png: &[u8],
 ) -> (PageResult, Usage) {
-    let t = &Stoppable { inner: t, stop };
+    let t = &Stoppable {
+        inner: t,
+        stop,
+        kill,
+    };
     let mut prescan = Usage::default();
     let inventory = match layers.config.mode {
         LayersMode::Standard => None,
@@ -194,7 +207,9 @@ pub(crate) fn fetch_scenes(
 ) -> Result<Fetched> {
     let total = images.len();
     let next = AtomicUsize::new(0);
+    // stop：不再送出新請求（取消或某頁 Fatal）；kill：終止進行中的請求（只有取消）
     let stop = AtomicBool::new(false);
+    let kill = AtomicBool::new(false);
     let fatal: Mutex<Option<String>> = Mutex::new(None);
     let mut scenes: Vec<SceneSlot> = vec![None; total];
     let mut usage = Usage::default();
@@ -205,7 +220,7 @@ pub(crate) fn fetch_scenes(
         let (tx, rx) = mpsc::channel::<Event>();
         for _ in 0..WORKERS.min(total) {
             let tx = tx.clone();
-            let (next, stop, fatal) = (&next, &stop, &fatal);
+            let (next, stop, kill, fatal) = (&next, &stop, &kill, &fatal);
             scope.spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     let i = next.fetch_add(1, Ordering::SeqCst);
@@ -224,7 +239,7 @@ pub(crate) fn fetch_scenes(
                     let (result, prescan) = match upload_png(&images[i]) {
                         Ok(png) => {
                             let _ = tx.send(Event::State(i, LayersState::Waiting));
-                            fetch_page(t, stop, layers, &png)
+                            fetch_page(t, stop, kill, layers, &png)
                         }
                         Err(error) => (
                             PageResult::Fallback(error.to_string(), Usage::default()),
@@ -232,6 +247,7 @@ pub(crate) fn fetch_scenes(
                         ),
                     };
                     if let PageResult::Fatal(message) = &result {
+                        // 只停止送出新請求；其他頁進行中的請求可能已計費，讓它們做完
                         stop.store(true, Ordering::SeqCst);
                         fatal
                             .lock()
@@ -245,7 +261,23 @@ pub(crate) fn fetch_scenes(
         drop(tx);
 
         // 主執行緒：轉發進度、收集結果，直到所有工作執行緒結束。
-        for event in rx {
+        // 一段時間沒有事件就送心跳，讓使用者在等待回應時也能取消。
+        let cancel = |cancelled: &mut bool| {
+            *cancelled = true;
+            stop.store(true, Ordering::SeqCst);
+            kill.store(true, Ordering::SeqCst);
+        };
+        loop {
+            let event = match rx.recv_timeout(HEARTBEAT) {
+                Ok(event) => event,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !cancelled && !progress(Progress::Heartbeat) {
+                        cancel(&mut cancelled);
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let (page, state) = match event {
                 Event::State(page, state) => (page, state),
                 Event::Finished(page, result, prescan) => {
@@ -275,8 +307,7 @@ pub(crate) fn fetch_scenes(
                 }
             };
             if !cancelled && !progress(Progress::Layers { page, total, state }) {
-                cancelled = true;
-                stop.store(true, Ordering::SeqCst);
+                cancel(&mut cancelled);
             }
         }
     });
@@ -607,6 +638,160 @@ pub(crate) mod tests {
             prompts.iter().any(|p| p.contains("- teacher (center)")),
             "{prompts:?}"
         );
+    }
+
+    /// 等待回應時可被終止的傳輸替身：`post_cancellable` 每 10 ms 檢查終止旗標。
+    struct BlockingTransport {
+        killed: AtomicUsize,
+    }
+
+    impl Transport for BlockingTransport {
+        fn post(
+            &self,
+            _model: &str,
+            _api_key: &str,
+            _body: &Value,
+            _policy: &RequestPolicy,
+        ) -> std::result::Result<Vec<u8>, TransportError> {
+            panic!("應呼叫 post_cancellable，才能在等待時終止請求")
+        }
+
+        fn post_cancellable(
+            &self,
+            _model: &str,
+            _api_key: &str,
+            _body: &Value,
+            _policy: &RequestPolicy,
+            stop: &AtomicBool,
+        ) -> std::result::Result<Vec<u8>, TransportError> {
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_secs(30) {
+                if stop.load(Ordering::SeqCst) {
+                    self.killed.fetch_add(1, Ordering::SeqCst);
+                    return Err(TransportError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("等了 30 秒仍未被終止")
+        }
+
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    /// 三個工作執行緒都在等回應時按取消：數秒內結束，且三個請求都被終止。
+    #[test]
+    fn cancel_while_every_worker_waits_returns_promptly() {
+        let t = BlockingTransport {
+            killed: AtomicUsize::new(0),
+        };
+        let layers = cloud_layers("cancel-waiting", LayersMode::Standard);
+        let started = std::time::Instant::now();
+        let result = fetch_scenes(&t, &layers, &pages(3), &[None, None, None], &mut |p| {
+            p != Progress::Heartbeat
+        });
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "{:?}",
+            result.err()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(t.killed.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn heartbeats_are_sent_while_waiting() {
+        let svg = background_only_svg();
+        let t = FakeTransport::new(move |_, _| Ok(nb3_response(Some(&svg))))
+            .with_delay(Duration::from_millis(600));
+        let layers = cloud_layers("heartbeat", LayersMode::Standard);
+        let mut beats = 0;
+        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |p| {
+            if p == Progress::Heartbeat {
+                beats += 1;
+            }
+            true
+        });
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(beats >= 1, "等待 600 ms 應至少收到 1 次心跳");
+    }
+
+    /// 第一個請求等第二個也送出後才回 401；第二個 300 ms 後成功，期間檢查終止旗標。
+    struct FatalThenSlow {
+        calls: AtomicUsize,
+        killed: AtomicUsize,
+        svg: String,
+    }
+
+    impl Transport for FatalThenSlow {
+        fn post(
+            &self,
+            _model: &str,
+            _api_key: &str,
+            _body: &Value,
+            _policy: &RequestPolicy,
+        ) -> std::result::Result<Vec<u8>, TransportError> {
+            panic!("應呼叫 post_cancellable")
+        }
+
+        fn post_cancellable(
+            &self,
+            _model: &str,
+            _api_key: &str,
+            _body: &Value,
+            _policy: &RequestPolicy,
+            stop: &AtomicBool,
+        ) -> std::result::Result<Vec<u8>, TransportError> {
+            let started = std::time::Instant::now();
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                while self.calls.load(Ordering::SeqCst) < 2
+                    && started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(TransportError::Status(401, "API key not valid".into()));
+            }
+            while started.elapsed() < Duration::from_millis(300) {
+                if stop.load(Ordering::SeqCst) {
+                    self.killed.fetch_add(1, Ordering::SeqCst);
+                    return Err(TransportError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(nb3_response(Some(&self.svg)))
+        }
+
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    /// 某頁金鑰錯誤時，其他頁進行中的請求可能已計費：讓它做完並寫入快取，不終止。
+    #[test]
+    fn fatal_error_lets_in_flight_requests_finish() {
+        let t = FatalThenSlow {
+            calls: AtomicUsize::new(0),
+            killed: AtomicUsize::new(0),
+            svg: background_only_svg(),
+        };
+        let layers = cloud_layers("fatal-in-flight", LayersMode::Standard);
+        let result = fetch_scenes(&t, &layers, &pages(2), &[None, None], &mut |_| true);
+        let Err(Error::Config(msg)) = result else {
+            panic!("應為 Config 錯誤")
+        };
+        assert!(msg.contains("401"), "{msg}");
+        assert_eq!(
+            t.killed.load(Ordering::SeqCst),
+            0,
+            "Fatal 不應終止其他頁的請求"
+        );
+        let cached = std::fs::read_dir(&layers.config.cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .count();
+        assert_eq!(cached, 1, "第 2 頁的回應應已寫入快取");
     }
 
     /// 取消後不再送出新的計費請求：逾時的頁不重試。

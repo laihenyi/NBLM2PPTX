@@ -280,6 +280,8 @@ pub fn progress_fraction(progress: n2p_pipeline::Progress) -> (f32, String) {
             0.05 * ratio(page, total),
             format!("雲端拆圖層 {}/{total}", page + 1),
         ),
+        // worker 不轉送心跳；這個分支只為了讓 match 完整
+        Progress::Heartbeat => (0.0, String::new()),
     }
 }
 

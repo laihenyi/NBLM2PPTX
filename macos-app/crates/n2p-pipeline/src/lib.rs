@@ -163,6 +163,8 @@ pub enum Progress {
         total: usize,
         state: LayersState,
     },
+    /// 等待雲端回應期間每 250 ms 一次；回呼回傳 `false` 即取消，進行中的請求會被終止。
+    Heartbeat,
 }
 
 /// 一頁 NB3 拆圖層的狀態。
