@@ -251,6 +251,34 @@ fn scale_about_center(r: Rect, k: f64) -> Rect {
     Rect::ltrb(cx - hw, cy - hh, cx + hw, cy + hh)
 }
 
+/// 外框繞中心旋轉 `rot_deg` 後的軸對齊外接矩形。
+pub(crate) fn rotated_bounds(r: Rect, rot_deg: f64) -> Rect {
+    if rot_deg == 0.0 {
+        return r;
+    }
+    let (s, c) = rot_deg.to_radians().sin_cos();
+    let (hw, hh) = (r.width_pt() / 2.0, r.height_pt() / 2.0);
+    let (ew, eh) = (hw * c.abs() + hh * s.abs(), hw * s.abs() + hh * c.abs());
+    let (cx, cy) = (
+        (r.left_pt + r.right_pt) / 2.0,
+        (r.top_pt + r.bottom_pt) / 2.0,
+    );
+    Rect::ltrb(cx - ew, cy - eh, cx + ew, cy + eh)
+}
+
+/// 未配對的 Vision 框有這個比例以上落在 SVG 文字框內時，視為同一段文字（Vision 讀錯）。
+const ABSORB_OVERLAP: f64 = 0.5;
+
+fn absorbed(r: &Rect, svg_bounds: &[Rect]) -> bool {
+    let area = r.width_pt().max(0.0) * r.height_pt().max(0.0);
+    area > 0.0
+        && svg_bounds.iter().any(|b| {
+            let w = (r.right_pt.min(b.right_pt) - r.left_pt.max(b.left_pt)).max(0.0);
+            let h = (r.bottom_pt.min(b.bottom_pt) - r.top_pt.max(b.top_pt)).max(0.0);
+            w * h / area >= ABSORB_OVERLAP
+        })
+}
+
 fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
@@ -469,13 +497,17 @@ pub(crate) fn anchor_texts(
         });
     }
 
-    // 沒有任何一行被配對的 Vision 區塊。
+    // 沒有任何一行被配對的 Vision 區塊；落在 SVG 文字框底下的視為已配對（Vision 讀錯）。
+    let svg_bounds: Vec<Rect> = out
+        .iter()
+        .map(|a| rotated_bounds(a.rect, a.rot_deg))
+        .collect();
     for &(bi, block) in &blocks {
         let any_matched = vision_lines
             .iter()
             .zip(&vision_taken)
             .any(|(v, taken)| v.block == bi && *taken);
-        if any_matched {
+        if any_matched || absorbed(&scale_bbox(block.bbox, layout_scale), &svg_bounds) {
             continue;
         }
         out.push(AnchoredText {
@@ -630,9 +662,8 @@ pub(crate) mod tests {
         let l = layout(vec![block("完全不同內容", 100, 66, 340, 106)]);
         let out = anchor_texts(&s, &l, 1.0, 1.0, 1.0);
         let sources: Vec<TextSource> = out.iter().map(|a| a.source).collect();
-        assert_eq!(sources, [TextSource::SvgOnly, TextSource::VisionOnly]);
-        assert_eq!(out[1].layer_index, usize::MAX);
-        assert_eq!(out[1].item_index, 0, "VisionOnly 的 item_index 是區塊索引");
+        // 文字不同 → 不配對；Vision 框落在 SVG 文字框內 → 吸收，不另出文字框。
+        assert_eq!(sources, [TextSource::SvgOnly]);
     }
 
     #[test]
@@ -750,6 +781,32 @@ pub(crate) mod tests {
         assert!(
             (x - 500.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6,
             "({x},{y})"
+        );
+    }
+    #[test]
+    fn garbled_vision_line_under_svg_text_is_absorbed() {
+        // 弧形文字 Vision 常讀錯（「春天花開」→「春夭花閞」），相似度低於門檻；
+        // 但它就在 SVG 文字框底下，不能再補一個 VisionOnly 文字框。
+        use n2p_svgscene::PathCmd::{LineTo, MoveTo};
+        let s = scene(vec![path_item(
+            "春天花開",
+            vec![MoveTo(10.0, 250.0), LineTo(410.0, 250.0)],
+        )]);
+        let l = layout(vec![
+            block("春夭花閞", 170, 238, 250, 262),
+            block("遠處的字", 600, 400, 700, 430),
+        ]);
+        let out = anchor_texts(&s, &l, 1.0, 1.0, 1.0);
+        let vision_only: Vec<_> = out
+            .iter()
+            .filter(|a| a.source == TextSource::VisionOnly)
+            .collect();
+        assert_eq!(vision_only.len(), 1);
+        assert_eq!(vision_only[0].lines.join(""), "遠處的字");
+        assert_eq!(vision_only[0].layer_index, usize::MAX);
+        assert_eq!(
+            vision_only[0].item_index, 1,
+            "VisionOnly 的 item_index 是區塊索引"
         );
     }
 }

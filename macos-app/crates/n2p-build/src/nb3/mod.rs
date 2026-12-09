@@ -30,7 +30,7 @@ use crate::{
 use composite::LayerCompositor;
 use quality::QualityFail;
 use raster::PageMap;
-use text::{AnchoredText, TextSource};
+use text::{AnchoredText, TextSource, rotated_bounds};
 
 /// 形狀名稱裡圖層 id 的最大字元數。
 const MAX_ID_CHARS: usize = 40;
@@ -174,7 +174,7 @@ pub(crate) fn build_scene_page(
         text_autofit: options.text_autofit,
         text_mode: options.text_mode,
     };
-    match plan_scene_page(input, scene, &env) {
+    match plan_scene_page(input, scene, &env, options) {
         Ok(plan) => emit_scene_page(deck, index, input, plan, options, custom_inpaint),
         Err(fallback) => {
             let mut report = build_page(
@@ -198,6 +198,7 @@ fn plan_scene_page(
     input: &PageInput<'_>,
     scene: &Scene,
     env: &TextEnv<'_>,
+    options: &BuildOptions,
 ) -> std::result::Result<ScenePlan, Nb3Fallback> {
     if !quality::background_ok(scene) {
         return Err(Nb3Fallback::Quality(QualityFail::NoBackground));
@@ -213,6 +214,11 @@ fn plan_scene_page(
         h as f64 / env.slide_height_pt.max(f64::EPSILON),
     );
     let build_err = |what: &str, e: &dyn fmt::Display| Nb3Fallback::Build(format!("{what}：{e}"));
+    // 物件圖片的像素密度比照背景：PageSize 時每個版面 pt 一個像素。
+    let object_scale = match options.background_resolution {
+        BackgroundResolution::FullImage => 1.0,
+        BackgroundResolution::PageSize => (layout.size_pt.0 / w as f64).min(1.0),
+    };
 
     // ── 1. 文字：SVG 文字配對 Vision；只有 Vision 看到的照本機方式補上 ──────
     let mut text_mask = Mask::new(w, h);
@@ -278,6 +284,9 @@ fn plan_scene_page(
     }
 
     // ── 3. 品質檢查 ──────────────────────────────────────────────────────
+    if std::env::var_os("N2P_NB3_DEBUG").is_some() {
+        debug_report(layout, image_scale, (w, h), &object_alpha, &vision_px_boxes);
+    }
     quality::check_scene(scene, layout, &object_alpha, &vision_px_boxes)
         .map_err(Nb3Fallback::Quality)?;
     drop(object_alpha);
@@ -300,12 +309,20 @@ fn plan_scene_page(
                     continue;
                 };
                 let out = compositor.object_at(&p.img, p.x0, p.y0);
-                let png = encode_png(&out).map_err(|e| build_err("PNG", &e))?;
+                let (ow, oh) = out.dimensions();
+                let png = if object_scale < 1.0 {
+                    let tw = ((ow as f64 * object_scale).round() as u32).max(1);
+                    let th = ((oh as f64 * object_scale).round() as u32).max(1);
+                    encode_png(&resize_premultiplied(&out, tw, th))
+                } else {
+                    encode_png(&out)
+                }
+                .map_err(|e| build_err("PNG", &e))?;
                 let rect = Rect::ltrb(
                     p.x0 as f64 / px_per_pt.0,
                     p.y0 as f64 / px_per_pt.1,
-                    (p.x0 + out.width()) as f64 / px_per_pt.0,
-                    (p.y0 + out.height()) as f64 / px_per_pt.1,
+                    (p.x0 + ow) as f64 / px_per_pt.0,
+                    (p.y0 + oh) as f64 / px_per_pt.1,
                 );
                 planned.insert(
                     (li, ii),
@@ -382,6 +399,38 @@ fn plan_scene_page(
         vision_erases,
         skipped_text,
     })
+}
+
+/// 診斷輸出（`N2P_NB3_DEBUG`）：未配對的 Vision 框，以及設計文件 §6.8 字面版
+/// （所有 Vision 框都檢查是否被烤進物件）的結果，供與收窄版比較。
+fn debug_report(
+    layout: &n2p_layout::LayoutPage,
+    image_scale: f64,
+    (w, h): (u32, u32),
+    object_alpha: &[(String, Mask)],
+    vision_only: &[BBox],
+) {
+    eprintln!("[nb3] 未配對 Vision 框 {} 個", vision_only.len());
+    for b in vision_only {
+        let text = layout
+            .blocks
+            .iter()
+            .find(|blk| blk.bbox.scale(image_scale).clamp(w as i64, h as i64) == *b)
+            .map(|blk| blk.text.replace('\n', " "))
+            .unwrap_or_default();
+        eprintln!("[nb3]   {b:?} {text}");
+    }
+    let all: Vec<BBox> = text::counted_blocks(layout)
+        .iter()
+        .map(|(_, blk)| blk.bbox.scale(image_scale).clamp(w as i64, h as i64))
+        .collect();
+    let literal = object_alpha
+        .iter()
+        .find_map(|(id, m)| quality::baked_overlap(m, &all).map(|o| (id, o)));
+    match literal {
+        Some((id, o)) => eprintln!("[nb3] §6.8 字面版：退回（{id} 蓋住 {:.0}%）", o * 100.0),
+        None => eprintln!("[nb3] §6.8 字面版：通過"),
+    }
 }
 
 /// 把規劃好的內容寫入第 `index` 頁。
@@ -491,21 +540,6 @@ fn encode_background(
     elements::encode_background_image(&image, allow_smart_jpeg)
 }
 
-/// 外框繞中心旋轉 `rot_deg` 後的軸對齊外接矩形。
-fn rotated_bounds(r: Rect, rot_deg: f64) -> Rect {
-    if rot_deg == 0.0 {
-        return r;
-    }
-    let (s, c) = rot_deg.to_radians().sin_cos();
-    let (hw, hh) = (r.width_pt() / 2.0, r.height_pt() / 2.0);
-    let (ew, eh) = (hw * c.abs() + hh * s.abs(), hw * s.abs() + hh * c.abs());
-    let (cx, cy) = (
-        (r.left_pt + r.right_pt) / 2.0,
-        (r.top_pt + r.bottom_pt) / 2.0,
-    );
-    Rect::ltrb(cx - ew, cy - eh, cx + ew, cy + eh)
-}
-
 fn union_rect(a: Rect, b: Rect) -> Rect {
     Rect::ltrb(
         a.left_pt.min(b.left_pt),
@@ -558,6 +592,28 @@ fn crop_to_alpha(full: &RgbaImage, pad: u32) -> Option<PlacedRaster> {
     let (x1, y1) = ((x1 + pad).min(w), (y1 + pad).min(h));
     let img = image::imageops::crop_imm(full, x0, y0, x1 - x0, y1 - y0).to_image();
     Some(PlacedRaster { x0, y0, img })
+}
+
+/// 以預乘 alpha 縮放，避免透明像素的顏色滲進邊緣。
+fn resize_premultiplied(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let pre = RgbaImage::from_fn(img.width(), img.height(), |x, y| {
+        let p = img.get_pixel(x, y);
+        let a = p[3] as u32;
+        let m = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+        image::Rgba([m(p[0]), m(p[1]), m(p[2]), p[3]])
+    });
+    let mut out = image::imageops::resize(&pre, w, h, image::imageops::FilterType::CatmullRom);
+    for p in out.pixels_mut() {
+        let a = p[3] as u32;
+        if a == 0 {
+            *p = image::Rgba([0, 0, 0, 0]);
+        } else {
+            for c in 0..3 {
+                p[c] = ((p[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    out
 }
 
 fn encode_png(img: &RgbaImage) -> std::result::Result<Vec<u8>, image::ImageError> {
@@ -1284,5 +1340,54 @@ mod tests {
             xml.contains(r#"<a:xfrm rot="5400000">"#),
             "垂直路徑 → 旋轉 90°"
         );
+    }
+    #[test]
+    fn object_pictures_follow_page_size_resolution() {
+        // 影像 1920 px、版面 960 pt：PageSize 時物件圖片縮成每 pt 一個像素。
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![
+                bg_layer(),
+                layer(
+                    "obj",
+                    vec![raster(rectf(100.0, 100.0, 200.0, 100.0), [200, 0, 0, 255])],
+                ),
+            ],
+        };
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            ..Default::default()
+        };
+        let image = RgbImage::filled(1920, 1080, [250, 250, 250]);
+        let input = PageInput {
+            layout: &layout,
+            image: &image,
+            scene: Some(&scene),
+        };
+        let env = TextEnv {
+            scale: 1.0,
+            layout_width_pt: 960.0,
+            slide_width_pt: 960.0,
+            slide_height_pt: 540.0,
+            latin_font: "Calibri",
+            east_asian_font: None,
+            text_autofit: false,
+            text_mode: crate::TextMode::Erase,
+        };
+        let size_of = |options: &BuildOptions| {
+            let plan = plan_scene_page(&input, &scene, &env, options).unwrap();
+            let PlannedItem::Picture { png, .. } = &plan.layers[0].items[0] else {
+                panic!("應為圖片")
+            };
+            let img = image::load_from_memory(png).unwrap();
+            (img.width(), img.height())
+        };
+        let full = size_of(&BuildOptions {
+            background_resolution: crate::BackgroundResolution::FullImage,
+            ..Default::default()
+        });
+        let page = size_of(&BuildOptions::default());
+        assert_eq!(full, (408, 208), "alpha 外框 400×200 ＋ 4 px");
+        assert_eq!(page, (204, 104));
     }
 }
