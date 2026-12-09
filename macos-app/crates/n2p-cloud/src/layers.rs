@@ -9,6 +9,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
@@ -90,6 +91,22 @@ pub trait Transport: Sync {
         policy: &RequestPolicy,
     ) -> Result<Vec<u8>, TransportError>;
 
+    /// 同 [`Transport::post`]，但 `stop` 設下後不再送出，且終止進行中的請求。
+    /// 預設實作只在送出前檢查一次；能中途終止的傳輸（[`CurlTransport`]）會覆寫。
+    fn post_cancellable(
+        &self,
+        model: &str,
+        api_key: &str,
+        body: &Value,
+        policy: &RequestPolicy,
+        stop: &AtomicBool,
+    ) -> Result<Vec<u8>, TransportError> {
+        if stop.load(Ordering::SeqCst) {
+            return Err(TransportError::Cancelled);
+        }
+        self.post(model, api_key, body, policy)
+    }
+
     /// 重試前的等待。測試替身覆寫成不真的等。
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
@@ -107,7 +124,18 @@ impl Transport for CurlTransport {
         body: &Value,
         policy: &RequestPolicy,
     ) -> Result<Vec<u8>, TransportError> {
-        crate::http::post_once(model, api_key, body, policy)
+        crate::http::post_once(model, api_key, body, policy, None)
+    }
+
+    fn post_cancellable(
+        &self,
+        model: &str,
+        api_key: &str,
+        body: &Value,
+        policy: &RequestPolicy,
+        stop: &AtomicBool,
+    ) -> Result<Vec<u8>, TransportError> {
+        crate::http::post_once(model, api_key, body, policy, Some(stop))
     }
 }
 
@@ -623,6 +651,15 @@ mod tests {
         fn sleep(&self, duration: Duration) {
             self.sleeps.lock().unwrap().push(duration);
         }
+    }
+
+    #[test]
+    fn default_post_cancellable_refuses_after_stop() {
+        let t = FakeTransport::new(Vec::new());
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let result = t.post_cancellable("m", "k", &serde_json::json!({}), &NB3_POLICY, &stop);
+        assert_eq!(result, Err(TransportError::Cancelled));
+        assert_eq!(t.calls(), 0);
     }
 
     fn inline(mime: &str, data: &[u8]) -> Value {
