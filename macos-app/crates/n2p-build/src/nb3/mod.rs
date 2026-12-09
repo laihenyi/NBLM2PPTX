@@ -382,7 +382,7 @@ fn plan_scene_page(
                 let Some(p) = placed.remove(&(li, ii)) else {
                     continue;
                 };
-                let nb3_only = erased_under_object(&erase_changed, &erase_owners, li, &p);
+                let nb3_only = erased_under_object(image, &erase_changed, &erase_owners, li, &p);
                 let out = compositor.object_at(&p.img, p.x0, p.y0, nb3_only.as_ref());
                 let (ow, oh) = out.dimensions();
                 let png = if object_scale < 1.0 {
@@ -509,7 +509,11 @@ fn boxes_overlap(a: &BBox, b: &BBox) -> bool {
 /// 圖層 `layer_index` 之下的文字，其擦字範圍落在物件 `p` 內的像素（與 `p.img` 同尺寸）；沒有則 `None`。
 /// 物件在文字之上時，原圖那裡看到的是物件本身，去字只會把物件擦糊，所以改取 NB3
 ///（設計文件 §6.5，停止點 C 核准）。物件在文字之下（卡片上的標題）不受影響。
+///
+/// 只保留與去字前原圖對得上的連通塊（同物件的對齊檢查）：NB3 若把物件放在原圖沒有它的位置，
+/// 那裡原圖看到的是文字，改取 NB3 會讓物件蓋住文字。
 fn erased_under_object(
+    original: &RgbImage,
     changed: &Mask,
     owners: &[(BBox, usize)],
     layer_index: usize,
@@ -535,7 +539,14 @@ fn erased_under_object(
             }
         }
     }
-    out
+    let mut out = out?;
+    let mut nb3 = RgbImage::new(lw, lh);
+    for (x, y, q) in p.img.enumerate_pixels() {
+        nb3.set_pixel(x, y, [q[0], q[1], q[2]]);
+    }
+    let before_erase = original.crop(BBox::new(px0, py0, px0 + lw as i64, py0 + lh as i64));
+    composite::drop_misaligned(&mut out, &nb3, &before_erase, MISALIGN_DIFF);
+    (!out.is_empty()).then_some(out)
 }
 
 /// 去字：本機流程在原圖上修補（設計文件 §6.5 依停止點 B 決定修改：文字區不取 NB3 像素）。
@@ -1747,11 +1758,15 @@ mod tests {
 
     /// 標題文字（灰底深色筆畫）與一個物件；物件範圍內也有筆畫，代表擦字範圍伸進物件
     ///（例如人物的臉被旁邊文字的擦字範圍蓋到）。原圖物件色 (160,30,30)，NB3 物件色 (200,0,0)，
-    /// 兩者差距小於對齊門檻。回傳物件圖片在頁面像素 (352..356, 90) 的顏色。
-    fn object_pixels_where_erase_reaches(object_above_text: bool) -> Vec<[u8; 4]> {
+    /// 兩者差距小於對齊門檻。`object_in_band` 為 false 時，原圖文字帶上下 18 px 內看不到物件
+    ///（灰底），代表 NB3 把物件放在原圖沒有它的位置。回傳物件圖片在頁面像素 (352..356, 90) 的顏色。
+    fn object_pixels_where_erase_reaches(
+        object_above_text: bool,
+        object_in_band: bool,
+    ) -> Vec<[u8; 4]> {
         let obj = layer(
             "obj",
-            vec![raster(rectf(300.0, 60.0, 100.0, 60.0), [200, 0, 0, 255])],
+            vec![raster(rectf(300.0, 0.0, 100.0, 240.0), [200, 0, 0, 255])],
         );
         let title = layer("title", vec![text(TITLE, 100.0, 100.0)]);
         let layers = if object_above_text {
@@ -1769,10 +1784,11 @@ mod tests {
             ..Default::default()
         };
         let mut image = page_with_strokes(104, 640, 78, 102);
-        for y in 60..120 {
+        for y in 0..240 {
             for x in 300..400 {
                 let stroke = (78..102).contains(&y) && (x - 104) % 8 < 3;
-                if !stroke {
+                let near_band = (60..120).contains(&y);
+                if !stroke && (object_in_band || !near_band) {
                     image.set_pixel(x, y, [160, 30, 30]);
                 }
             }
@@ -1803,14 +1819,21 @@ mod tests {
     /// 物件在文字之上：擦字範圍落在物件上的像素取 NB3，不取被擦糊的原圖（停止點 C 核准）。
     #[test]
     fn object_above_text_takes_nb3_where_the_erase_reached_it() {
-        let px = object_pixels_where_erase_reaches(true);
+        let px = object_pixels_where_erase_reaches(true, true);
         assert!(px.iter().any(|&p| is_nb3_red(p)), "{px:?}");
+    }
+
+    /// 物件在文字之上，但原圖文字帶裡看不到它（NB3 放錯位置）：不改取 NB3，免得蓋住文字。
+    #[test]
+    fn misplaced_object_above_text_keeps_the_erased_original() {
+        let px = object_pixels_where_erase_reaches(true, false);
+        assert!(px.iter().all(|&p| !is_nb3_red(p)), "{px:?}");
     }
 
     /// 物件在文字之下（卡片上的標題）：維持去字後的原圖（停止點 B 決定），不換成 NB3。
     #[test]
     fn object_below_text_keeps_the_erased_original() {
-        let px = object_pixels_where_erase_reaches(false);
+        let px = object_pixels_where_erase_reaches(false, true);
         assert!(px.iter().all(|&p| !is_nb3_red(p)), "{px:?}");
     }
 

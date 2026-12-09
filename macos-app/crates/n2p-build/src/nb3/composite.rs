@@ -173,7 +173,12 @@ impl<'a> LayerCompositor<'a> {
 
 /// 從 `region` 移除 NB3 與原圖差太多的連通塊（4 連通）。
 /// 差異取每像素三通道平均絕對差，塊內取中位數，對物件邊緣的小偏移不敏感。
-fn drop_misaligned(region: &mut Mask, nb3: &RgbImage, original: &RgbImage, max_diff: u8) {
+pub(crate) fn drop_misaligned(
+    region: &mut Mask,
+    nb3: &RgbImage,
+    original: &RgbImage,
+    max_diff: u8,
+) {
     let (w, h) = (region.width, region.height);
     let debug = std::env::var_os("N2P_NB3_DEBUG").is_some();
     let mut seen = vec![false; (w as usize) * (h as usize)];
