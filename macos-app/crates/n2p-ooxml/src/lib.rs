@@ -63,6 +63,7 @@ pub mod props;
 pub mod shape;
 pub mod slide;
 pub mod table;
+pub mod vector;
 pub mod xml;
 
 pub use background::Background;
@@ -78,3 +79,4 @@ pub use shape::{
     TextRun, Wrap,
 };
 pub use table::{TableCell, TableShape};
+pub use vector::{EffectSpec, Fill, GeomCmd, Geometry, GradStop, LineSpec, VectorShape};
