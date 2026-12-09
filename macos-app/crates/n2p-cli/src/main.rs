@@ -51,6 +51,15 @@ enum ModelsAction {
     Status,
 }
 
+/// NB3 雲端拆圖層的細度。
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CloudLayersArg {
+    /// 通用指令（約 US$0.5／頁）
+    Standard,
+    /// 先以文字模型列出元素清單再逐一點名（約 US$0.6–1.0／頁）
+    Fine,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum TextModeArg {
     /// 擦除式（預設）：先從背景擦掉原稿文字筆畫，再疊上文字框
@@ -170,8 +179,13 @@ struct ConvertArgs {
     #[arg(long, value_name = "KEY")]
     gemini_key: Option<String>,
 
-    /// Gemini 語意精修模型名稱
-    #[arg(long, value_name = "MODEL", default_value = "gemini-2.5-flash")]
+    /// 以 Gemini Nano Banana 3 把每頁拆成可編輯的圖層（需自備 API key、搭配 `--extract-objects`；
+    /// 按頁計費，回應在本機快取 7 天）
+    #[arg(long, value_name = "MODE")]
+    cloud_layers: Option<CloudLayersArg>,
+
+    /// Gemini 文字模型名稱（語意精修、精細拆圖層的元素清單預掃）
+    #[arg(long, value_name = "MODEL", default_value = n2p_cloud::DEFAULT_TEXT_MODEL)]
     gemini_model: String,
 
     /// 背景保留完整點陣化解析度（檔案較大但較清晰）
@@ -306,9 +320,9 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         }
     };
 
-    let cloud = if args.cloud_refine || args.cloud_inpaint {
-        let key = args
-            .gemini_key
+    // 金鑰來源依序：`--gemini-key`、環境變數 `GEMINI_API_KEY`、本機已儲存的金鑰
+    let gemini_key = |feature: &str| {
+        args.gemini_key
             .clone()
             .filter(|k| !k.trim().is_empty())
             .or_else(|| {
@@ -319,17 +333,42 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
             .or_else(n2p_cloud::load_saved_key)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "啟用 `--cloud-refine` / `--cloud-inpaint` 需要 `--gemini-key <KEY>` 或設定環境變數 `GEMINI_API_KEY`"
+                    "啟用 {feature} 需要 `--gemini-key <KEY>` 或設定環境變數 `GEMINI_API_KEY`"
                 )
-            })?;
-        let mut cfg = n2p_cloud::CloudConfig::new(key);
-        if !args.gemini_model.trim().is_empty() {
-            cfg.text_model = args.gemini_model.trim().to_owned();
-        }
+            })
+    };
+    let text_model = match args.gemini_model.trim() {
+        "" => n2p_cloud::DEFAULT_TEXT_MODEL.to_owned(),
+        model => model.to_owned(),
+    };
+
+    let cloud = if args.cloud_refine || args.cloud_inpaint {
+        let mut cfg =
+            n2p_cloud::CloudConfig::new(gemini_key("`--cloud-refine` / `--cloud-inpaint`")?);
+        cfg.text_model = text_model.clone();
         cfg.use_generative_inpaint = args.cloud_inpaint;
         Some(cfg)
     } else {
         None
+    };
+
+    let cloud_layers = match args.cloud_layers {
+        None => None,
+        Some(_) if !args.extract_objects => {
+            anyhow::bail!("`--cloud-layers` 需要同時使用 `--extract-objects`")
+        }
+        Some(mode) => Some(n2p_pipeline::CloudLayers {
+            config: n2p_cloud::LayersConfig {
+                mode: match mode {
+                    CloudLayersArg::Standard => n2p_cloud::LayersMode::Standard,
+                    CloudLayersArg::Fine => n2p_cloud::LayersMode::Fine,
+                },
+                cache_dir: n2p_cloud::default_cache_dir()
+                    .ok_or_else(|| anyhow::anyhow!("找不到雲端快取資料夾（HOME 未設定）"))?,
+            },
+            api_key: gemini_key("`--cloud-layers`")?,
+            text_model,
+        }),
     };
 
     let options = ConvertOptions {
@@ -382,10 +421,21 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         work_dir: args.work_dir.clone(),
         cloud,
         nb3_svg_dir: args.nb3_svg_dir.clone(),
+        cloud_layers,
     };
 
     println!("來源：{}", args.input.display());
-    let report = n2p_pipeline::convert(&args.input, &output, &options)?;
+    let report =
+        n2p_pipeline::convert_with_progress(&args.input, &output, &options, &mut |progress| {
+            if let n2p_pipeline::Progress::Layers { page, total, state } = progress {
+                println!(
+                    "  NB3 拆圖層 {}/{total}：{}",
+                    page + 1,
+                    layers_state_label(state)
+                );
+            }
+            true
+        })?;
 
     println!("輸出：{}", output.display());
     println!("  頁數        {}", report.pages);
@@ -400,8 +450,27 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         for (page, reason) in &nb3.fallbacks {
             println!("  退回本機    p{page}：{reason}");
         }
+        if options.cloud_layers.is_some() {
+            println!(
+                "  token       輸入 {}、影像 {}、其他 {}",
+                nb3.prompt_tokens, nb3.image_tokens, nb3.other_tokens
+            );
+            println!("  費用        US${:.4}", nb3.cost_usd);
+            println!("  費用只計入已收到回應的呼叫；逾時或中斷的呼叫可能另有計費。");
+        }
     }
     Ok(())
+}
+
+fn layers_state_label(state: n2p_pipeline::LayersState) -> &'static str {
+    use n2p_pipeline::LayersState;
+    match state {
+        LayersState::Uploading => "上傳",
+        LayersState::Waiting => "等待回應",
+        LayersState::Cached => "使用快取",
+        LayersState::Done => "完成",
+        LayersState::Fallback => "退回本機",
+    }
 }
 
 fn info(args: InfoArgs) -> anyhow::Result<()> {

@@ -11,6 +11,11 @@
 
 #[cfg(feature = "cloud")]
 mod cloud_bridge;
+#[cfg(feature = "cloud")]
+mod cloud_layers;
+
+#[cfg(feature = "cloud")]
+pub use cloud_layers::CloudLayers;
 
 use std::path::{Path, PathBuf};
 
@@ -86,6 +91,9 @@ pub struct ConvertOptions {
     pub cloud: Option<n2p_cloud::CloudConfig>,
     /// NB3 圖層場景目錄（開發用）：第 N 頁讀 `p{N}.svg`。只在 `build.extract_objects` 為真時生效。
     pub nb3_svg_dir: Option<PathBuf>,
+    /// NB3 雲端拆圖層（需同時開 `build.extract_objects`；不能與 `nb3_svg_dir` 並用）。
+    #[cfg(feature = "cloud")]
+    pub cloud_layers: Option<CloudLayers>,
 }
 
 impl Default for ConvertOptions {
@@ -102,6 +110,8 @@ impl Default for ConvertOptions {
             #[cfg(feature = "cloud")]
             cloud: None,
             nb3_svg_dir: None,
+            #[cfg(feature = "cloud")]
+            cloud_layers: None,
         }
     }
 }
@@ -144,7 +154,38 @@ pub enum Progress {
     Build { page: usize, total: usize },
     /// 寫出 PPTX。
     Save,
+    /// NB3 雲端拆圖層（在版面辨識之前，最多 3 頁同時進行）。
+    Layers {
+        page: usize,
+        total: usize,
+        state: LayersState,
+    },
 }
+
+/// 一頁 NB3 拆圖層的狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayersState {
+    /// 縮圖、編碼、開始上傳。
+    Uploading,
+    /// 已送出，等待 NB3 回應。
+    Waiting,
+    /// 命中快取，沒有送出。
+    Cached,
+    /// 收到圖層。
+    Done,
+    /// 失敗，這一頁改用本機流程。
+    Fallback,
+}
+
+/// 一頁的 NB3 場景：`None` 表示沒有要求 NB3；`Some(Err)` 是退回本機的原因。
+type SceneSlot = Option<std::result::Result<n2p_svgscene::Scene, String>>;
+
+/// 補白成 16:9 的頁：NB3 場景座標對應原頁面，不能直接套用。
+const WIDENED_REASON: &str = "widescreen: 頁面補白成 16:9 後，場景座標對不上";
+
+/// 雲端快取保留天數（設計文件 §6.2）。
+#[cfg(feature = "cloud")]
+const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// 把 PDF 轉成 PPTX。
 pub fn convert(
@@ -163,6 +204,44 @@ pub fn convert_with_progress(
     options: &ConvertOptions,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<ConvertReport> {
+    #[cfg(feature = "cloud")]
+    return convert_with_transport(
+        pdf_path,
+        out_path,
+        options,
+        progress,
+        &n2p_cloud::CurlTransport,
+    );
+    #[cfg(not(feature = "cloud"))]
+    convert_with_transport(pdf_path, out_path, options, progress)
+}
+
+/// [`convert_with_progress`] 的本體；`transport` 是 NB3 請求的測試接縫。
+pub(crate) fn convert_with_transport(
+    pdf_path: &Path,
+    out_path: &Path,
+    options: &ConvertOptions,
+    progress: &mut dyn FnMut(Progress) -> bool,
+    #[cfg(feature = "cloud")] transport: &dyn n2p_cloud::Transport,
+) -> Result<ConvertReport> {
+    #[cfg(feature = "cloud")]
+    if let Some(layers) = &options.cloud_layers {
+        if !options.build.extract_objects {
+            return Err(Error::Config(
+                "雲端拆圖層需要同時開啟物件擷取（--extract-objects）".into(),
+            ));
+        }
+        if options.nb3_svg_dir.is_some() {
+            return Err(Error::Config(
+                "雲端拆圖層不能與 NB3 場景目錄同時使用".into(),
+            ));
+        }
+        if let Err(error) =
+            n2p_cloud::Cache::new(&layers.config.cache_dir).purge_older_than(CACHE_MAX_AGE)
+        {
+            eprintln!("  ! 無法清除過期的雲端快取：{error}");
+        }
+    }
     if options.dpi <= 0.0 {
         return Err(Error::Config(format!(
             "DPI 必須大於 0，實際 {}",
@@ -241,6 +320,21 @@ pub fn convert_with_progress(
         images.push(image);
     }
 
+    // ── 1.5 NB3 雲端拆圖層（版面辨識之前：金鑰錯誤時不必先等 Vision）──────────
+    #[cfg(feature = "cloud")]
+    let cloud_fetched = match &options.cloud_layers {
+        Some(layers) => {
+            let skip: Vec<Option<String>> = widened
+                .iter()
+                .map(|w| w.then(|| WIDENED_REASON.to_owned()))
+                .collect();
+            Some(cloud_layers::fetch_scenes(
+                transport, layers, &images, &skip, progress,
+            )?)
+        }
+        None => None,
+    };
+
     // ── 2. 版面 ───────────────────────────────────────────────────────────
     if !progress(Progress::Layout) {
         return Err(Error::Cancelled);
@@ -253,18 +347,32 @@ pub fn convert_with_progress(
         .nb3_svg_dir
         .as_deref()
         .filter(|_| options.build.extract_objects);
-    let scenes: Vec<Option<std::result::Result<n2p_svgscene::Scene, String>>> = selected
+    #[allow(unused_mut)]
+    let mut scenes: Vec<SceneSlot> = selected
         .iter()
         .zip(&widened)
         .map(|(page_num, widened)| {
             let scene = load_scene(nb3_dir?, *page_num)?;
             Some(if *widened {
-                Err("widescreen: 頁面補白成 16:9 後，場景座標對不上".to_owned())
+                Err(WIDENED_REASON.to_owned())
             } else {
                 scene
             })
         })
         .collect();
+    #[allow(unused_mut)]
+    let mut nb3_active = nb3_dir.is_some();
+    #[allow(unused_mut)]
+    let mut usage = Nb3Summary::default();
+    #[cfg(feature = "cloud")]
+    if let Some(fetched) = cloud_fetched {
+        scenes = fetched.scenes;
+        nb3_active = true;
+        usage.prompt_tokens = fetched.usage.prompt_tokens;
+        usage.image_tokens = fetched.usage.image_tokens;
+        usage.other_tokens = fetched.usage.other_tokens;
+        usage.cost_usd = fetched.usage.cost_usd();
+    }
     let inputs: Vec<PageInput<'_>> = layouts
         .iter()
         .zip(images.iter())
@@ -300,7 +408,13 @@ pub fn convert_with_progress(
         pictures: report.pages.iter().map(|p| p.pictures).sum(),
         watermarks_removed,
         output_bytes: std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0),
-        nb3: nb3_dir.map(|_| nb3_summary(&selected, &scenes, &report.pages)),
+        nb3: nb3_active.then(|| Nb3Summary {
+            prompt_tokens: usage.prompt_tokens,
+            image_tokens: usage.image_tokens,
+            other_tokens: usage.other_tokens,
+            cost_usd: usage.cost_usd,
+            ..nb3_summary(&selected, &scenes, &report.pages)
+        }),
     })
 }
 
@@ -317,7 +431,7 @@ fn load_scene(dir: &Path, page: usize) -> Option<std::result::Result<n2p_svgscen
 
 fn nb3_summary(
     selected: &[usize],
-    scenes: &[Option<std::result::Result<n2p_svgscene::Scene, String>>],
+    scenes: &[SceneSlot],
     pages: &[n2p_build::PageReport],
 ) -> Nb3Summary {
     let mut summary = Nb3Summary::default();
@@ -618,6 +732,117 @@ mod tests {
             nb3.fallbacks[0].1.starts_with("parse:"),
             "{:?}",
             nb3.fallbacks
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    fn layers_options(name: &str) -> ConvertOptions {
+        let mut options = ConvertOptions {
+            dpi: 72.0,
+            layout: LayoutSource::None,
+            inpaint: false,
+            cloud_layers: Some(cloud_layers::tests::cloud_layers(
+                name,
+                n2p_cloud::LayersMode::Standard,
+            )),
+            ..Default::default()
+        };
+        options.build.extract_objects = true;
+        options
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn layers_mode_requires_extract_objects() {
+        use cloud_layers::tests::FakeTransport;
+        let t = FakeTransport::new(|_, _| unreachable!("不應送出"));
+        let mut options = layers_options("needs-objects");
+        options.build.extract_objects = false;
+        let out = temp_out("layers-needs-objects.pptx");
+        let result = convert_with_transport(&example_pdf(), &out, &options, &mut |_| true, &t);
+        assert!(
+            matches!(result, Err(Error::Config(_))),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(t.calls(), 0);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn fatal_layers_error_aborts_conversion() {
+        use cloud_layers::tests::FakeTransport;
+        let t = FakeTransport::new(|_, _| {
+            Err(n2p_cloud::TransportError::Status(401, "bad key".into()))
+        });
+        let out = temp_out("layers-fatal.pptx");
+        let _ = std::fs::remove_file(&out);
+        let result = convert_with_transport(
+            &example_pdf(),
+            &out,
+            &layers_options("fatal"),
+            &mut |_| true,
+            &t,
+        );
+        let Err(Error::Config(msg)) = result else {
+            panic!("應為 Config 錯誤：{:?}", result.err())
+        };
+        assert!(msg.contains("401"), "{msg}");
+        assert!(!out.exists(), "中止時不寫出檔案");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn failed_page_falls_back_and_is_reported() {
+        use cloud_layers::tests::{FakeTransport, nb3_response};
+        let t = FakeTransport::new(|_, _| Ok(nb3_response(None)));
+        let report = convert_with_transport(
+            &example_pdf(),
+            &temp_out("layers-failed.pptx"),
+            &layers_options("failed"),
+            &mut |_| true,
+            &t,
+        )
+        .unwrap();
+        let nb3 = report.nb3.expect("有 NB3 統計");
+        assert!(nb3.nb3_pages.is_empty());
+        assert_eq!(
+            nb3.fallbacks.iter().map(|f| f.0).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(nb3.fallbacks[0].1.contains("SVG"), "{:?}", nb3.fallbacks);
+        // 2 頁 × 2 次都收到回應：都計費
+        assert_eq!(nb3.image_tokens, 4 * 1000);
+        assert!(nb3.cost_usd > 0.0);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn cloud_layers_route_pages_through_nb3() {
+        use cloud_layers::tests::{FakeTransport, background_only_svg, nb3_response};
+        let svg = background_only_svg();
+        let t = FakeTransport::new(move |_, _| Ok(nb3_response(Some(&svg))));
+        let mut seen = Vec::new();
+        let report = convert_with_transport(
+            &example_pdf(),
+            &temp_out("layers-ok.pptx"),
+            &layers_options("ok"),
+            &mut |p| {
+                seen.push(p);
+                true
+            },
+            &t,
+        )
+        .unwrap();
+        let nb3 = report.nb3.expect("有 NB3 統計");
+        assert_eq!(nb3.nb3_pages, vec![1, 2]);
+        assert_eq!(nb3.prompt_tokens, 200);
+        let layout_at = seen.iter().position(|p| *p == Progress::Layout).unwrap();
+        assert!(
+            seen[..layout_at]
+                .iter()
+                .any(|p| matches!(p, Progress::Layers { .. })),
+            "拆圖層在版面辨識之前：{seen:?}"
         );
     }
 

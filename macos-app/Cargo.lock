@@ -2494,6 +2494,7 @@ dependencies = [
 name = "n2p-pipeline"
 version = "0.2.0"
 dependencies = [
+ "image 0.25.9",
  "n2p-build",
  "n2p-cloud",
  "n2p-core",

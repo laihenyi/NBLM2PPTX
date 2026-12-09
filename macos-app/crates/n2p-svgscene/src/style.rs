@@ -334,8 +334,7 @@ mod tests {
 
     #[test]
     fn import_with_semicolons_inside_url_is_skipped() {
-        let rules =
-            parse_css("@import url('https://x/css2?family=A:wght@500;600;700');.t{fill:#fff}");
+        let rules = parse_css("@import url('fonts.css?family=A:wght@500;600;700');.t{fill:#fff}");
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].selectors[0].class.as_deref(), Some("t"));
     }

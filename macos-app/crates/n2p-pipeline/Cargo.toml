@@ -12,6 +12,7 @@ cloud = ["dep:n2p-cloud"]
 
 [dependencies]
 thiserror.workspace = true
+image.workspace = true
 n2p-build = { path = "../n2p-build" }
 n2p-cloud = { path = "../n2p-cloud", optional = true }
 n2p-core = { path = "../n2p-core" }

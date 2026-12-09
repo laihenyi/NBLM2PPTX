@@ -276,6 +276,10 @@ pub fn progress_fraction(progress: n2p_pipeline::Progress) -> (f32, String) {
             format!("產生投影片 {}/{total}", page + 1),
         ),
         Progress::Save => (0.95, "寫出檔案".into()),
+        Progress::Layers { page, total, .. } => (
+            0.05 * ratio(page, total),
+            format!("雲端拆圖層 {}/{total}", page + 1),
+        ),
     }
 }
 
