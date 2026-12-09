@@ -11,11 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
+use crate::spill::{SpillDir, SvgFile};
+use crate::{Error, LayersState, Progress, Result, SceneSlot};
 use n2p_cloud::{LayersError, LayersMode, Transport, Usage};
 use n2p_core::RgbImage;
-use n2p_svgscene::Scene;
-
-use crate::{Error, LayersState, Progress, Result, SceneSlot};
 
 /// 同時進行的請求數。
 const WORKERS: usize = 3;
@@ -93,8 +92,9 @@ pub(crate) fn upload_png(image: &RgbImage) -> Result<Vec<u8>> {
 
 /// 一頁的結果。
 enum PageResult {
+    /// 解析成功，SVG 已寫進暫存資料夾。
     Scene {
-        scene: Box<Scene>,
+        file: SvgFile,
         usage: Usage,
         cached: bool,
     },
@@ -137,15 +137,18 @@ impl Transport for Stoppable<'_> {
     }
 }
 
-/// 送出一頁：精細模式先預掃元素清單；SVG 解析失敗也算退回。`stop` 設下後不再送出新請求，
+/// 送出一頁：精細模式先預掃元素清單；SVG 解析失敗也算退回。解析成功的 SVG 寫進 `spill`，
+/// 解析出的場景直接丟棄（組頁時才再載入）。`stop` 設下後不再送出新請求，
 /// `kill` 設下後終止進行中的請求。回傳結果與預掃用量。
 fn fetch_page(
     t: &dyn Transport,
     stop: &AtomicBool,
     kill: &AtomicBool,
     layers: &CloudLayers,
-    png: &[u8],
+    page: (usize, &[u8]),
+    spill: &SpillDir,
 ) -> (PageResult, Usage) {
+    let (index, png) = page;
     let t = &Stoppable {
         inner: t,
         stop,
@@ -184,11 +187,17 @@ fn fetch_page(
         inventory.as_deref(),
     ) {
         Ok(result) => match crate::parse_scene(&result.svg) {
-            Ok(scene) => PageResult::Scene {
-                scene: Box::new(scene),
-                usage: result.usage,
-                cached: result.from_cache,
-            },
+            Ok(scene) => {
+                drop(scene);
+                match spill.write(index, &result.svg) {
+                    Ok(file) => PageResult::Scene {
+                        file,
+                        usage: result.usage,
+                        cached: result.from_cache,
+                    },
+                    Err(e) => PageResult::Fallback(format!("暫存 SVG：{e}"), result.usage),
+                }
+            }
             Err(reason) => PageResult::Fallback(reason, result.usage),
         },
         Err(LayersError::Failed(message, usage)) => PageResult::Fallback(message, usage),
@@ -198,11 +207,13 @@ fn fetch_page(
 }
 
 /// 逐頁送 NB3。`skip[i]` 有值的頁不送出，直接記為退回（例如補白成 16:9 的頁）。
+/// 解析成功的頁寫進 `spill`，結果只帶檔案位置。
 pub(crate) fn fetch_scenes(
     t: &dyn Transport,
     layers: &CloudLayers,
     images: &[RgbImage],
     skip: &[Option<String>],
+    spill: &SpillDir,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Fetched> {
     let total = images.len();
@@ -239,7 +250,7 @@ pub(crate) fn fetch_scenes(
                     let (result, prescan) = match upload_png(&images[i]) {
                         Ok(png) => {
                             let _ = tx.send(Event::State(i, LayersState::Waiting));
-                            fetch_page(t, stop, kill, layers, &png)
+                            fetch_page(t, stop, kill, layers, (i, &png), spill)
                         }
                         Err(error) => (
                             PageResult::Fallback(error.to_string(), Usage::default()),
@@ -284,12 +295,12 @@ pub(crate) fn fetch_scenes(
                     prescan_usage += prescan;
                     match result {
                         PageResult::Scene {
-                            scene,
+                            file,
                             usage: page_usage,
                             cached,
                         } => {
                             usage += page_usage;
-                            scenes[page] = Some(Ok(*scene));
+                            scenes[page] = Some(Ok(file));
                             let state = if cached {
                                 LayersState::Cached
                             } else {
@@ -463,6 +474,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// 測試用暫存資料夾（語句結束即刪除）。
+    fn spill() -> SpillDir {
+        SpillDir::create_in(&std::env::temp_dir().join("n2p-pipeline-test-spill")).unwrap()
+    }
+
     /// 每頁顏色不同，避免快取鍵相同。
     fn pages(n: usize) -> Vec<RgbImage> {
         (0..n)
@@ -493,7 +509,10 @@ pub(crate) mod tests {
             .with_delay(Duration::from_millis(40));
         let layers = cloud_layers("three", LayersMode::Standard);
         let images = pages(7);
-        let fetched = fetch_scenes(&t, &layers, &images, &vec![None; 7], &mut |_| true).unwrap();
+        let fetched = fetch_scenes(&t, &layers, &images, &vec![None; 7], &spill(), &mut |_| {
+            true
+        })
+        .unwrap();
         assert_eq!(t.calls(), 7);
         assert_eq!(t.max_in_flight.load(Ordering::SeqCst), 3);
         assert!(fetched.scenes.iter().all(|s| matches!(s, Some(Ok(_)))));
@@ -506,7 +525,7 @@ pub(crate) mod tests {
         let t = FakeTransport::new(move |_, _| Ok(nb3_response(Some(&svg))));
         let layers = cloud_layers("skip", LayersMode::Standard);
         let skip = vec![Some("widescreen".to_owned()), None];
-        let fetched = fetch_scenes(&t, &layers, &pages(2), &skip, &mut |_| true).unwrap();
+        let fetched = fetch_scenes(&t, &layers, &pages(2), &skip, &spill(), &mut |_| true).unwrap();
         assert_eq!(t.calls(), 1);
         assert!(matches!(&fetched.scenes[0], Some(Err(r)) if r == "widescreen"));
         assert!(matches!(fetched.scenes[1], Some(Ok(_))));
@@ -519,7 +538,7 @@ pub(crate) mod tests {
             .with_delay(Duration::from_millis(40));
         let layers = cloud_layers("cancel", LayersMode::Standard);
         let mut seen = Vec::new();
-        let result = fetch_scenes(&t, &layers, &pages(9), &vec![None; 9], &mut |p| {
+        let result = fetch_scenes(&t, &layers, &pages(9), &vec![None; 9], &spill(), &mut |p| {
             seen.push(p);
             false
         });
@@ -544,7 +563,14 @@ pub(crate) mod tests {
         let t = FakeTransport::new(|_, _| Err(TransportError::Status(403, "denied".into())))
             .with_delay(Duration::from_millis(20));
         let layers = cloud_layers("fatal", LayersMode::Standard);
-        let result = fetch_scenes(&t, &layers, &pages(9), &vec![None; 9], &mut |_| true);
+        let result = fetch_scenes(
+            &t,
+            &layers,
+            &pages(9),
+            &vec![None; 9],
+            &spill(),
+            &mut |_| true,
+        );
         let Err(Error::Config(msg)) = result else {
             panic!("應為 Config 錯誤")
         };
@@ -565,7 +591,9 @@ pub(crate) mod tests {
             }
         });
         let layers = cloud_layers("fatal-spend", LayersMode::Standard);
-        let result = fetch_scenes(&t, &layers, &pages(2), &[None, None], &mut |_| true);
+        let result = fetch_scenes(&t, &layers, &pages(2), &[None, None], &spill(), &mut |_| {
+            true
+        });
         let Err(Error::Config(msg)) = result else {
             panic!("應為 Config 錯誤")
         };
@@ -580,7 +608,7 @@ pub(crate) mod tests {
         let layers = cloud_layers("states", LayersMode::Standard);
         let images = pages(1);
         let mut seen = Vec::new();
-        fetch_scenes(&t, &layers, &images, &[None], &mut |p| {
+        fetch_scenes(&t, &layers, &images, &[None], &spill(), &mut |p| {
             seen.push(p);
             true
         })
@@ -602,7 +630,7 @@ pub(crate) mod tests {
         );
         // 第二次命中快取
         seen.clear();
-        fetch_scenes(&t, &layers, &images, &[None], &mut |p| {
+        fetch_scenes(&t, &layers, &images, &[None], &spill(), &mut |p| {
             seen.push(p);
             true
         })
@@ -631,13 +659,31 @@ pub(crate) mod tests {
             }
         });
         let layers = cloud_layers("fine", LayersMode::Fine);
-        fetch_scenes(&t, &layers, &pages(1), &[None], &mut |_| true).unwrap();
+        fetch_scenes(&t, &layers, &pages(1), &[None], &spill(), &mut |_| true).unwrap();
         assert_eq!(t.calls(), 2);
         let prompts = t.prompts.lock().unwrap();
         assert!(
             prompts.iter().any(|p| p.contains("- teacher (center)")),
             "{prompts:?}"
         );
+    }
+
+    /// 解析成功的頁寫進暫存資料夾，組頁時才載入。
+    #[test]
+    fn fetched_pages_are_kept_on_disk() {
+        let svg = background_only_svg();
+        let t = FakeTransport::new(move |_, _| Ok(nb3_response(Some(&svg))));
+        let layers = cloud_layers("kept-on-disk", LayersMode::Standard);
+        let spill = SpillDir::create_in(&layers.config.cache_dir.join("spill")).unwrap();
+        let fetched =
+            fetch_scenes(&t, &layers, &pages(2), &[None, None], &spill, &mut |_| true).unwrap();
+        for slot in &fetched.scenes {
+            let Some(Ok(file)) = slot else {
+                panic!("應為暫存檔：{slot:?}")
+            };
+            assert!(file.path().exists());
+            assert!(file.path().starts_with(spill.path()));
+        }
     }
 
     /// 等待回應時可被終止的傳輸替身：`post_cancellable` 每 10 ms 檢查終止旗標。
@@ -686,9 +732,14 @@ pub(crate) mod tests {
         };
         let layers = cloud_layers("cancel-waiting", LayersMode::Standard);
         let started = std::time::Instant::now();
-        let result = fetch_scenes(&t, &layers, &pages(3), &[None, None, None], &mut |p| {
-            p != Progress::Heartbeat
-        });
+        let result = fetch_scenes(
+            &t,
+            &layers,
+            &pages(3),
+            &[None, None, None],
+            &spill(),
+            &mut |p| p != Progress::Heartbeat,
+        );
         assert!(
             matches!(result, Err(Error::Cancelled)),
             "{:?}",
@@ -709,7 +760,7 @@ pub(crate) mod tests {
             .with_delay(Duration::from_millis(600));
         let layers = cloud_layers("heartbeat", LayersMode::Standard);
         let mut beats = 0;
-        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |p| {
+        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &spill(), &mut |p| {
             if p == Progress::Heartbeat {
                 beats += 1;
             }
@@ -776,7 +827,9 @@ pub(crate) mod tests {
             svg: background_only_svg(),
         };
         let layers = cloud_layers("fatal-in-flight", LayersMode::Standard);
-        let result = fetch_scenes(&t, &layers, &pages(2), &[None, None], &mut |_| true);
+        let result = fetch_scenes(&t, &layers, &pages(2), &[None, None], &spill(), &mut |_| {
+            true
+        });
         let Err(Error::Config(msg)) = result else {
             panic!("應為 Config 錯誤")
         };
@@ -800,7 +853,7 @@ pub(crate) mod tests {
         let t = FakeTransport::new(|_, _| Err(TransportError::Timeout))
             .with_delay(Duration::from_millis(100));
         let layers = cloud_layers("cancel-retry", LayersMode::Standard);
-        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |_| false);
+        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &spill(), &mut |_| false);
         assert!(
             matches!(result, Err(Error::Cancelled)),
             "{:?}",
@@ -827,7 +880,7 @@ pub(crate) mod tests {
         })
         .with_delay(Duration::from_millis(100));
         let layers = cloud_layers("cancel-prescan", LayersMode::Fine);
-        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |_| false);
+        let result = fetch_scenes(&t, &layers, &pages(1), &[None], &spill(), &mut |_| false);
         assert!(
             matches!(result, Err(Error::Cancelled)),
             "{:?}",
@@ -854,7 +907,8 @@ pub(crate) mod tests {
             }
         });
         let layers = cloud_layers("prescan-usage", LayersMode::Fine);
-        let fetched = fetch_scenes(&t, &layers, &pages(1), &[None], &mut |_| true).unwrap();
+        let fetched =
+            fetch_scenes(&t, &layers, &pages(1), &[None], &spill(), &mut |_| true).unwrap();
         assert_eq!(
             fetched.prescan_usage,
             Usage {

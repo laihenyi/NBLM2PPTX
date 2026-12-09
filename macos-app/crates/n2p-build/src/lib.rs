@@ -209,13 +209,25 @@ impl Default for BuildOptions {
     }
 }
 
+/// 一頁 NB3 場景的來源。組到這一頁時才呼叫 `load`，組完即釋放場景。
+pub trait SceneSource: Sync {
+    fn load(&self) -> std::result::Result<n2p_svgscene::Scene, String>;
+}
+
+/// 回傳複本（給測試與小型呼叫端）。
+impl SceneSource for n2p_svgscene::Scene {
+    fn load(&self) -> std::result::Result<n2p_svgscene::Scene, String> {
+        Ok(self.clone())
+    }
+}
+
 /// 一頁的輸入。
 pub struct PageInput<'a> {
     pub layout: &'a LayoutPage,
     /// 已去水印（或未去水印）的頁面影像，像素座標。
     pub image: &'a RgbImage,
-    /// NB3 圖層場景。有值時改用場景組頁，品質檢查不過再退回本機流程。
-    pub scene: Option<&'a n2p_svgscene::Scene>,
+    /// NB3 圖層場景。有值時改用場景組頁，品質檢查不過或載入失敗再退回本機流程。
+    pub scene: Option<&'a dyn SceneSource>,
 }
 
 /// 這一頁用哪條流程產生。
@@ -326,18 +338,32 @@ pub fn build_deck_with_hooks(
         if index > 0 {
             merge::append_slide(&mut deck, &template, 0).map_err(Error::Ooxml)?;
         }
-        let page_report = match input.scene {
-            Some(scene) => nb3::build_scene_page(
+        // 組到這一頁才載入場景，這一頁組完即釋放
+        let page_report = match input.scene.map(SceneSource::load) {
+            Some(Ok(scene)) => nb3::build_scene_page(
                 &mut deck,
                 index,
                 input,
-                scene,
+                &scene,
                 &slide_size,
                 options,
                 east_asian.as_deref(),
                 &latin,
                 custom_inpaint.as_deref_mut(),
             )?,
+            Some(Err(reason)) => PageReport {
+                source: PageSource::Nb3Fallback(reason),
+                ..build_page(
+                    &mut deck,
+                    index,
+                    input,
+                    &slide_size,
+                    options,
+                    east_asian.as_deref(),
+                    &latin,
+                    custom_inpaint.as_deref_mut(),
+                )?
+            },
             None => build_page(
                 &mut deck,
                 index,

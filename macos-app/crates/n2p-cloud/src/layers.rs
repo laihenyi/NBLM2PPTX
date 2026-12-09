@@ -480,6 +480,28 @@ fn parse_inventory(resp: &Value) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// 快取資料夾底下放組頁用 SVG 暫存的子資料夾名稱。
+pub const SPILL_SUBDIR: &str = "spill";
+
+/// 刪除 `dir` 底下修改時間不晚於 `cutoff` 的子資料夾。`dir` 不存在時回傳 0。
+fn purge_folders(dir: &std::path::Path, cutoff: SystemTime) -> io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if metadata.is_dir() && metadata.modified()? <= cutoff {
+            fs::remove_dir_all(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// 回應快取：每個鍵一個 `{key}.json`。
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -545,7 +567,8 @@ impl Cache {
         fs::rename(&tmp, &path)
     }
 
-    /// 刪除修改時間早於 `age` 之前的快取檔，回傳刪除的數量。
+    /// 刪除修改時間早於 `age` 之前的快取檔，以及 [`SPILL_SUBDIR`] 底下同樣過期的暫存資料夾
+    ///（App 被強制結束時殘留），回傳刪除的數量（一個資料夾計 1）。
     pub fn purge_older_than(&self, age: Duration) -> io::Result<usize> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -569,7 +592,7 @@ impl Cache {
                 removed += 1;
             }
         }
-        Ok(removed)
+        Ok(removed + purge_folders(&self.dir.join(SPILL_SUBDIR), cutoff)?)
     }
 }
 
@@ -898,6 +921,23 @@ mod tests {
         // 資料夾不存在也不算錯
         let missing = Cache::new(cfg.cache_dir.join("nope"));
         assert_eq!(missing.purge_older_than(Duration::ZERO).unwrap(), 0);
+    }
+
+    /// App 被強制結束時，組頁用的 SVG 暫存資料夾會殘留；7 天清理也要刪掉它。
+    #[test]
+    fn purge_also_removes_stale_spill_folders() {
+        let cfg = temp_cfg("purge-spill", LayersMode::Standard);
+        let folder = cfg.cache_dir.join("spill").join("n2p-nb3-x");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("p0.svg"), "<svg/>").unwrap();
+        let cache = Cache::new(&cfg.cache_dir);
+        assert_eq!(
+            cache.purge_older_than(Duration::from_secs(3600)).unwrap(),
+            0
+        );
+        assert!(folder.exists());
+        assert_eq!(cache.purge_older_than(Duration::ZERO).unwrap(), 1);
+        assert!(!folder.exists());
     }
 
     #[test]

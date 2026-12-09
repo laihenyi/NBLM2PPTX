@@ -1205,6 +1205,107 @@ mod tests {
         .unwrap()
     }
 
+    /// 載入時把 `load {i}` 記進共用紀錄的場景來源。
+    struct RecordingSource<'a> {
+        index: usize,
+        log: &'a std::sync::Mutex<Vec<String>>,
+        scene: Scene,
+    }
+
+    impl crate::SceneSource for RecordingSource<'_> {
+        fn load(&self) -> std::result::Result<Scene, String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("load {}", self.index));
+            Ok(self.scene.clone())
+        }
+    }
+
+    /// 組到哪一頁才載入那一頁的場景：記憶體只留一頁。
+    #[test]
+    fn scenes_load_one_page_at_a_time() {
+        let log = std::sync::Mutex::new(Vec::new());
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![bg_layer()],
+        };
+        let sources: Vec<RecordingSource> = (0..3)
+            .map(|index| RecordingSource {
+                index,
+                log: &log,
+                scene: scene.clone(),
+            })
+            .collect();
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            ..Default::default()
+        };
+        let image = RgbImage::filled(192, 108, [250, 250, 250]);
+        let inputs: Vec<PageInput> = sources
+            .iter()
+            .map(|source| PageInput {
+                layout: &layout,
+                image: &image,
+                scene: Some(source),
+            })
+            .collect();
+        let options = BuildOptions {
+            extract_objects: true,
+            ..Default::default()
+        };
+        crate::build_deck_with_progress(&inputs, &options, &mut |i| {
+            log.lock().unwrap().push(format!("progress {i}"));
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "progress 0",
+                "load 0",
+                "progress 1",
+                "load 1",
+                "progress 2",
+                "load 2"
+            ]
+        );
+    }
+
+    struct GoneSource;
+
+    impl crate::SceneSource for GoneSource {
+        fn load(&self) -> std::result::Result<Scene, String> {
+            Err("read: gone".into())
+        }
+    }
+
+    #[test]
+    fn failed_scene_load_falls_back_with_the_reason() {
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            ..Default::default()
+        };
+        let image = RgbImage::filled(192, 108, [250, 250, 250]);
+        let options = BuildOptions {
+            extract_objects: true,
+            ..Default::default()
+        };
+        let (_, report) = build_deck(
+            &[PageInput {
+                layout: &layout,
+                image: &image,
+                scene: Some(&GoneSource),
+            }],
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            report.pages[0].source,
+            PageSource::Nb3Fallback("read: gone".into())
+        );
+    }
+
     fn top_names(doc: &Document) -> Vec<String> {
         let tree = doc
             .root

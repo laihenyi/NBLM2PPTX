@@ -13,6 +13,7 @@
 mod cloud_bridge;
 #[cfg(feature = "cloud")]
 mod cloud_layers;
+mod spill;
 
 #[cfg(feature = "cloud")]
 pub use cloud_layers::CloudLayers;
@@ -182,8 +183,9 @@ pub enum LayersState {
     Fallback,
 }
 
-/// 一頁的 NB3 場景：`None` 表示沒有要求 NB3；`Some(Err)` 是退回本機的原因。
-type SceneSlot = Option<std::result::Result<n2p_svgscene::Scene, String>>;
+/// 一頁的 NB3 場景檔：`None` 表示沒有要求 NB3；`Some(Err)` 是退回本機的原因。
+/// 場景到組頁時才載入（[`n2p_build::SceneSource`]），記憶體只留一頁。
+type SceneSlot = Option<std::result::Result<spill::SvgFile, String>>;
 
 /// 補白成 16:9 的頁：NB3 場景座標對應原頁面，不能直接套用。
 const WIDENED_REASON: &str = "widescreen: 頁面補白成 16:9 後，場景座標對不上";
@@ -334,18 +336,26 @@ pub(crate) fn convert_with_transport(
     }
 
     // ── 1.5 NB3 雲端拆圖層（版面辨識之前：金鑰錯誤時不必先等 Vision）──────────
+    // 各頁 SVG 暫存在快取資料夾底下，存活到組頁結束；失敗與取消時由 Drop 刪除。
     #[cfg(feature = "cloud")]
-    let cloud_fetched = match &options.cloud_layers {
-        Some(layers) => {
+    let spill = match &options.cloud_layers {
+        Some(layers) => Some(spill::SpillDir::create_in(
+            &layers.config.cache_dir.join(n2p_cloud::SPILL_SUBDIR),
+        )?),
+        None => None,
+    };
+    #[cfg(feature = "cloud")]
+    let cloud_fetched = match (&options.cloud_layers, &spill) {
+        (Some(layers), Some(spill)) => {
             let skip: Vec<Option<String>> = widened
                 .iter()
                 .map(|w| w.then(|| WIDENED_REASON.to_owned()))
                 .collect();
             Some(cloud_layers::fetch_scenes(
-                transport, layers, &images, &skip, progress,
+                transport, layers, &images, &skip, spill, progress,
             )?)
         }
-        None => None,
+        _ => None,
     };
 
     // ── 2. 版面 ───────────────────────────────────────────────────────────
@@ -396,7 +406,10 @@ pub(crate) fn convert_with_transport(
         .map(|((layout, image), scene)| PageInput {
             layout,
             image,
-            scene: scene.as_ref().and_then(|s| s.as_ref().ok()),
+            scene: scene
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .map(|file| file as &dyn n2p_build::SceneSource),
         })
         .collect();
 
@@ -436,15 +449,14 @@ pub(crate) fn convert_with_transport(
     })
 }
 
-/// 讀 `dir/p{page}.svg`。檔案不存在時回傳 `None`（該頁走本機流程）。
-fn load_scene(dir: &Path, page: usize) -> Option<std::result::Result<n2p_svgscene::Scene, String>> {
+/// 找 `dir/p{page}.svg`。檔案不存在時回傳 `None`（該頁走本機流程）；解析留到組頁時。
+fn load_scene(dir: &Path, page: usize) -> SceneSlot {
     let path = dir.join(format!("p{page}.svg"));
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(Err(format!("read: {e}"))),
-    };
-    Some(parse_scene(&text))
+    match std::fs::metadata(&path) {
+        Ok(_) => Some(Ok(spill::SvgFile::new(path))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(Err(format!("read: {e}"))),
+    }
 }
 
 /// 解析 NB3 SVG。解析器 panic 時轉成該頁退回本機，不中止整份轉換

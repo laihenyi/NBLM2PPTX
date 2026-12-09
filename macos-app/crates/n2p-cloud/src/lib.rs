@@ -25,8 +25,8 @@ pub use config::{
 pub use inpaint::inpaint_masked_regions_with_gemini;
 pub use layers::{
     Cache, CurlTransport, Inventory, LayersConfig, LayersError, LayersMode, LayersResult,
-    NB3_MODEL, NB3_POLICY, RequestPolicy, Transport, TransportError, Usage, default_cache_dir,
-    fetch_layers, inventory_elements,
+    NB3_MODEL, NB3_POLICY, RequestPolicy, SPILL_SUBDIR, Transport, TransportError, Usage,
+    default_cache_dir, fetch_layers, inventory_elements,
 };
 pub use n2p_image::composite::{DEFAULT_FEATHER_PX, composite_feathered};
 pub use refine::{
