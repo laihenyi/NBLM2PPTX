@@ -525,6 +525,19 @@ mod tests {
     }
 
     #[test]
+    fn negative_shadow_direction_wraps_into_range() {
+        let mut s = shape(rect_geom(), Fill::None);
+        s.effects = vec![EffectSpec::OuterShadow {
+            dist_pt: 1.0,
+            dir_deg: -90.0,
+            blur_pt: 1.0,
+            rgb: [0, 0, 0],
+            alpha: 1.0,
+        }];
+        assert!(xml_of(s.build(7)).contains(r#"dir="16200000""#));
+    }
+
+    #[test]
     fn glow_precedes_outer_shadow_in_effect_list() {
         let mut s = shape(rect_geom(), Fill::None);
         s.effects = vec![

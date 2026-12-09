@@ -605,12 +605,11 @@ fn resize_premultiplied(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     let mut out = image::imageops::resize(&pre, w, h, image::imageops::FilterType::CatmullRom);
     for p in out.pixels_mut() {
         let a = p[3] as u32;
-        if a == 0 {
-            *p = image::Rgba([0, 0, 0, 0]);
-        } else {
-            for c in 0..3 {
-                p[c] = ((p[c] as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
+        // alpha 為 0 時顏色歸零。
+        for c in 0..3 {
+            p[c] = (p[c] as u32 * 255 + a / 2)
+                .checked_div(a)
+                .map_or(0, |v| v.min(255)) as u8;
         }
     }
     out
@@ -1434,7 +1433,14 @@ mod tests {
         let PlannedItem::Picture { rect, .. } = &plan.layers[0].items[0] else {
             panic!("應為圖片")
         };
-        assert!(rect.width_pt() < 200.0 && rect.height_pt() < 200.0, "{rect:?}");
-        assert_eq!(plan.background.pixel(5, 5), [200, 200, 200], "遠離物件處取原圖");
+        assert!(
+            rect.width_pt() < 200.0 && rect.height_pt() < 200.0,
+            "{rect:?}"
+        );
+        assert_eq!(
+            plan.background.pixel(5, 5),
+            [200, 200, 200],
+            "遠離物件處取原圖"
+        );
     }
 }

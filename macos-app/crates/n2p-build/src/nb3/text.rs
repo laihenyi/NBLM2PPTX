@@ -785,7 +785,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn garbled_vision_line_under_svg_text_is_absorbed() {
-        // 弧形文字 Vision 常讀錯（「春天花開」→「春夭花閞」），相似度低於門檻；
+        // 弧形文字 Vision 常讀錯（例如「春天花開」讀成「春夭花閞」），相似度低於門檻；
         // 但它就在 SVG 文字框底下，不能再補一個 VisionOnly 文字框。
         use n2p_svgscene::PathCmd::{LineTo, MoveTo};
         let s = scene(vec![path_item(
