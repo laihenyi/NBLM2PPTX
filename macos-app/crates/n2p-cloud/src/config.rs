@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::{Error, Result};
+use crate::{Consent, Error, Result};
 
 /// 預設語意校對模型。
 pub const DEFAULT_TEXT_MODEL: &str = "gemini-3.5-flash-lite";
@@ -13,7 +13,7 @@ pub const DEFAULT_IMAGE_MODEL: &str = "gemini-2.5-flash-image";
 const APP_SUPPORT_SUBDIR: &str = "com.yikai.nblm2pptx";
 const CONFIG_FILE_NAME: &str = "cloud.json";
 
-/// Gemini 雲端極致模式設定。
+/// Gemini 雲端極致模式設定（語意精修、局部去字）。必須持有 [`Consent`] 才能建立。
 ///
 /// [`fmt::Debug`] 會自動把 `api_key` 遮蔽為 `"***"`，避免金鑰外洩到日誌或錯誤訊息。
 #[derive(Clone, PartialEq, Eq)]
@@ -22,25 +22,18 @@ pub struct CloudConfig {
     pub text_model: String,
     pub image_model: String,
     pub use_generative_inpaint: bool,
-}
-
-impl Default for CloudConfig {
-    fn default() -> Self {
-        Self {
-            api_key: String::new(),
-            text_model: DEFAULT_TEXT_MODEL.to_owned(),
-            image_model: DEFAULT_IMAGE_MODEL.to_owned(),
-            use_generative_inpaint: false,
-        }
-    }
+    _consent: Consent,
 }
 
 impl CloudConfig {
     /// 以指定的 API key 建立預設設定。
-    pub fn new(api_key: impl Into<String>) -> Self {
+    pub fn new(api_key: impl Into<String>, consent: Consent) -> Self {
         Self {
             api_key: api_key.into(),
-            ..Self::default()
+            text_model: DEFAULT_TEXT_MODEL.to_owned(),
+            image_model: DEFAULT_IMAGE_MODEL.to_owned(),
+            use_generative_inpaint: false,
+            _consent: consent,
         }
     }
 
@@ -123,7 +116,7 @@ mod tests {
 
     #[test]
     fn defaults_match_spec() {
-        let cfg = CloudConfig::default();
+        let cfg = CloudConfig::new("", crate::consent::test_consent());
         assert_eq!(cfg.text_model, "gemini-3.5-flash-lite");
         assert_eq!(cfg.image_model, "gemini-2.5-flash-image");
         assert!(!cfg.use_generative_inpaint);
@@ -133,7 +126,7 @@ mod tests {
     #[test]
     fn debug_redacts_api_key() {
         let secret = "AIzaSySUPER_SECRET_KEY_1234567890";
-        let cfg = CloudConfig::new(secret);
+        let cfg = CloudConfig::new(secret, crate::consent::test_consent());
         let formatted = format!("{cfg:?}");
         assert!(
             !formatted.contains(secret),
@@ -153,13 +146,16 @@ mod tests {
 
     #[test]
     fn rejects_empty_or_newline_api_key() {
-        let cfg_empty = CloudConfig::new("   ");
+        let cfg_empty = CloudConfig::new("   ", crate::consent::test_consent());
         assert!(matches!(
             cfg_empty.validated_api_key(),
             Err(Error::MissingApiKey)
         ));
 
-        let cfg_nl = CloudConfig::new("AIzaKey\nInjected-Header: evil");
+        let cfg_nl = CloudConfig::new(
+            "AIzaKey\nInjected-Header: evil",
+            crate::consent::test_consent(),
+        );
         assert!(matches!(
             cfg_nl.validated_api_key(),
             Err(Error::InvalidApiKey(_))

@@ -367,8 +367,10 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
     };
 
     let cloud = if args.cloud_refine || args.cloud_inpaint {
-        let mut cfg =
-            n2p_cloud::CloudConfig::new(gemini_key("`--cloud-refine` / `--cloud-inpaint`", false)?);
+        let mut cfg = n2p_cloud::CloudConfig::new(
+            gemini_key("`--cloud-refine` / `--cloud-inpaint`", false)?,
+            n2p_cloud::Consent::from_command_line_flag(),
+        );
         cfg.text_model = text_model.clone();
         cfg.use_generative_inpaint = args.cloud_inpaint;
         Some(cfg)
@@ -382,14 +384,16 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
             anyhow::bail!("`--cloud-layers` 需要同時使用 `--extract-objects`")
         }
         Some(mode) => Some(n2p_pipeline::CloudLayers {
-            config: n2p_cloud::LayersConfig {
-                mode: match mode {
+            // 使用者明確下了 `--cloud-layers`，視同同意把頁面影像送到 Google
+            config: n2p_cloud::LayersConfig::new(
+                match mode {
                     CloudLayersArg::Standard => n2p_cloud::LayersMode::Standard,
                     CloudLayersArg::Fine => n2p_cloud::LayersMode::Fine,
                 },
-                cache_dir: n2p_cloud::default_cache_dir()
+                n2p_cloud::default_cache_dir()
                     .ok_or_else(|| anyhow::anyhow!("找不到雲端快取資料夾（HOME 未設定）"))?,
-            },
+                n2p_cloud::Consent::from_command_line_flag(),
+            ),
             api_key: gemini_key("`--cloud-layers`", true)?,
             text_model: text_model.clone(),
         }),

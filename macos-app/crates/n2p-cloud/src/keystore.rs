@@ -61,33 +61,11 @@ impl SecretStore for FileStore {
 
     fn set(&self, key: &str) -> Result<()> {
         let validated = validate_key_str(key)?;
-        let parent = self.path.parent().ok_or(Error::ConfigPathUnavailable)?;
-        fs::create_dir_all(parent)?;
-
-        let payload = serde_json::to_string_pretty(&StoredCloudConfig {
+        let mut payload = serde_json::to_string_pretty(&StoredCloudConfig {
             gemini_api_key: validated.to_owned(),
         })?;
-
-        // 在同一目錄先以 0o600 建立暫存檔，寫完再原子覆蓋，確保檔案全程不會對外可讀。
-        let pid = std::process::id();
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".cloud.{pid}.{seq}.tmp"));
-
-        let write_result = (|| -> Result<()> {
-            let mut file = create_private_file(&tmp_path)?;
-            file.write_all(payload.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            set_mode_0600(&tmp_path)?;
-            fs::rename(&tmp_path, &self.path)?;
-            set_mode_0600(&self.path)?;
-            Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_result
+        payload.push('\n');
+        write_private_atomic(&self.path, payload.as_bytes())
     }
 
     fn delete(&self) -> Result<()> {
@@ -97,6 +75,35 @@ impl SecretStore for FileStore {
             Err(err) => Err(Error::Io(err)),
         }
     }
+}
+
+/// 以 `0o600` 原子寫入：在同一資料夾先建立暫存檔，寫完再改名覆蓋，檔案全程不會對外可讀。
+/// 上層資料夾不存在時先建立。
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or(Error::ConfigPathUnavailable)?;
+    fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let pid = std::process::id();
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
+
+    let write_result = (|| -> Result<()> {
+        let mut file = create_private_file(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        set_mode_0600(&tmp_path)?;
+        fs::rename(&tmp_path, path)?;
+        set_mode_0600(path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 fn create_private_file(path: &Path) -> std::io::Result<fs::File> {

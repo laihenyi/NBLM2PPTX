@@ -211,19 +211,47 @@ pub fn convert_with_progress(
     options: &ConvertOptions,
     progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<ConvertReport> {
+    // 只有要求 NB3 時才建立會連網的傳輸（需要同意憑證）；其他情況用離線傳輸。
     #[cfg(feature = "cloud")]
-    return convert_with_transport(
-        pdf_path,
-        out_path,
-        options,
-        progress,
-        &n2p_cloud::CurlTransport,
-    );
+    return match &options.cloud_layers {
+        Some(layers) => convert_with_transport(
+            pdf_path,
+            out_path,
+            options,
+            progress,
+            &n2p_cloud::CurlTransport::new(layers.config.consent()),
+        ),
+        None => convert_with_transport(pdf_path, out_path, options, progress, &Offline),
+    };
     #[cfg(not(feature = "cloud"))]
     convert_with_transport(pdf_path, out_path, options, progress)
 }
 
 /// [`convert_with_progress`] 的本體；`transport` 是 NB3 請求的測試接縫。
+/// 沒有要求 NB3 時的傳輸：任何請求都拒絕。
+#[cfg(feature = "cloud")]
+struct Offline;
+
+#[cfg(feature = "cloud")]
+impl n2p_cloud::Transport for Offline {
+    fn post(
+        &self,
+        _model: &str,
+        _api_key: &str,
+        _body: &serde_json::Value,
+        _policy: &n2p_cloud::RequestPolicy,
+    ) -> std::result::Result<Vec<u8>, n2p_cloud::TransportError> {
+        Err(n2p_cloud::TransportError::Io("未啟用雲端".into()))
+    }
+}
+
+/// NB3 金鑰：去頭尾空白後不能是空的，也不能含任何空白或控制字元。
+#[cfg(feature = "cloud")]
+fn layers_key_ok(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty() && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub(crate) fn convert_with_transport(
     pdf_path: &Path,
     out_path: &Path,
@@ -233,6 +261,9 @@ pub(crate) fn convert_with_transport(
 ) -> Result<ConvertReport> {
     #[cfg(feature = "cloud")]
     if let Some(layers) = &options.cloud_layers {
+        if !layers_key_ok(&layers.api_key) {
+            return Err(Error::Config("NB3 金鑰是空的或格式不對".into()));
+        }
         if !options.build.extract_objects {
             return Err(Error::Config(
                 "雲端拆圖層需要同時開啟物件擷取（--extract-objects）".into(),
@@ -805,6 +836,36 @@ mod tests {
             "{:?}",
             result.err()
         );
+        assert_eq!(t.calls(), 0);
+    }
+
+    /// 金鑰空白或含空白、控制字元：點陣化之前就拒絕，不送出任何請求。
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn bad_key_stops_before_any_request() {
+        use cloud_layers::tests::FakeTransport;
+        let t = FakeTransport::new(|_, _| unreachable!("不應送出"));
+        for key in ["", "  ", "a b", "a\nb"] {
+            let mut options = layers_options("bad-key");
+            options.cloud_layers.as_mut().unwrap().api_key = key.into();
+            let out = temp_out("layers-bad-key.pptx");
+            let mut progressed = false;
+            let result = convert_with_transport(
+                &example_pdf(),
+                &out,
+                &options,
+                &mut |_| {
+                    progressed = true;
+                    true
+                },
+                &t,
+            );
+            let Err(Error::Config(msg)) = result else {
+                panic!("{key:?} 應為 Config 錯誤：{:?}", result.err())
+            };
+            assert!(msg.contains("金鑰"), "{key:?}：{msg}");
+            assert!(!progressed, "{key:?}：點陣化之前就應拒絕");
+        }
         assert_eq!(t.calls(), 0);
     }
 

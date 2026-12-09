@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use crate::Consent;
 use crate::b64;
 
 /// NB3 模型名稱。
@@ -40,12 +41,28 @@ pub enum LayersMode {
     Fine,
 }
 
-/// NB3 拆圖層設定（與 [`crate::CloudConfig`] 分開；計畫二的同意閘門包這層）。
+/// NB3 拆圖層設定（與 [`crate::CloudConfig`] 分開）。必須持有 [`Consent`] 才能建立。
 #[derive(Debug, Clone)]
 pub struct LayersConfig {
     pub mode: LayersMode,
     /// 回應快取資料夾（見 [`default_cache_dir`]）。
     pub cache_dir: PathBuf,
+    consent: Consent,
+}
+
+impl LayersConfig {
+    pub fn new(mode: LayersMode, cache_dir: PathBuf, consent: Consent) -> Self {
+        Self {
+            mode,
+            cache_dir,
+            consent,
+        }
+    }
+
+    /// 建立 [`CurlTransport`] 用的憑證。
+    pub fn consent(&self) -> &Consent {
+        &self.consent
+    }
 }
 
 /// 單次請求的逾時。
@@ -113,8 +130,18 @@ pub trait Transport: Sync {
     }
 }
 
-/// 透過系統 curl 送出請求（金鑰以 `0o600` 設定檔傳遞，不出現在命令列）。
-pub struct CurlTransport;
+/// 透過系統 curl 送出請求（金鑰經 stdin 傳給 curl，不出現在命令列）。必須持有 [`Consent`]。
+pub struct CurlTransport {
+    _consent: Consent,
+}
+
+impl CurlTransport {
+    pub fn new(consent: &Consent) -> Self {
+        Self {
+            _consent: consent.clone(),
+        }
+    }
+}
 
 impl Transport for CurlTransport {
     fn post(
@@ -727,10 +754,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        LayersConfig {
-            mode,
-            cache_dir: dir,
-        }
+        LayersConfig::new(mode, dir, crate::consent::test_consent())
     }
 
     #[test]
@@ -1026,7 +1050,8 @@ mod tests {
     fn live_invalid_key_is_fatal() {
         let fake = "AQ.invalid-key-for-n2p-test";
         let cfg = temp_cfg("live", LayersMode::Standard);
-        let err = fetch_layers(&CurlTransport, fake, &cfg, b"not-a-png", None).unwrap_err();
+        let transport = CurlTransport::new(cfg.consent());
+        let err = fetch_layers(&transport, fake, &cfg, b"not-a-png", None).unwrap_err();
         let LayersError::Fatal(msg) = err else {
             panic!("應為 Fatal：{err:?}")
         };

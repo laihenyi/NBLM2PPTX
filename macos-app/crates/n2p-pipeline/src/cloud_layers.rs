@@ -464,11 +464,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        // 同意紀錄放在快取資料夾旁邊，不混進快取的 .json 計數
+        let consent = n2p_cloud::ConsentRecord::at(dir.with_extension("consent.json"))
+            .grant()
+            .unwrap();
         CloudLayers {
-            config: n2p_cloud::LayersConfig {
-                mode,
-                cache_dir: dir,
-            },
+            config: n2p_cloud::LayersConfig::new(mode, dir, consent),
             api_key: "AQ.fake-key".into(),
             text_model: "gemini-3.5-flash-lite".into(),
         }

@@ -78,13 +78,6 @@ impl App {
             debug,
         };
         app.refresh_models();
-        #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-        if let Some(saved_key) = n2p_cloud::load_saved_key()
-            && !saved_key.trim().is_empty()
-        {
-            app.settings.gemini_api_key = saved_key;
-            app.settings.remember_api_key = true;
-        }
         let preset = app.debug.take_preset();
         DebugHooks::apply_settings(&preset, &mut app.settings);
         model::add_pdfs(&mut app.pdfs, preset.pdfs);
@@ -507,76 +500,6 @@ impl App {
                                 .desired_width(160.0),
                         );
                     });
-                    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-                    {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("雲端極致模式（選配，自備 API Key）").strong());
-                        ui.checkbox(
-                            &mut self.settings.cloud_refine,
-                            "啟用 Gemini 雲端語意精修（校對錯字、補齊直書與表格）",
-                        );
-                        if self.settings.cloud_refine {
-                            ui.indent("cloud-options", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("API Key");
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.settings.gemini_api_key,
-                                        )
-                                        .password(true)
-                                        .hint_text("AIza...")
-                                        .desired_width(220.0),
-                                    );
-                                    if resp.changed()
-                                        && self.settings.remember_api_key
-                                        && !self.settings.gemini_api_key.trim().is_empty()
-                                    {
-                                        let _ = n2p_cloud::save_key(&self.settings.gemini_api_key);
-                                    }
-                                });
-                                let remember_resp = ui.checkbox(
-                                    &mut self.settings.remember_api_key,
-                                    "記住金鑰（僅存本機）",
-                                );
-                                if remember_resp.changed() {
-                                    if self.settings.remember_api_key {
-                                        if !self.settings.gemini_api_key.trim().is_empty()
-                                            && let Err(err) =
-                                                n2p_cloud::save_key(&self.settings.gemini_api_key)
-                                        {
-                                            self.message =
-                                                Some((ERROR, format!("儲存金鑰失敗：{err}")));
-                                        }
-                                    } else if let Err(err) = n2p_cloud::clear_saved_key() {
-                                        self.message =
-                                            Some((ERROR, format!("清除金鑰失敗：{err}")));
-                                    }
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.label("模型");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.settings.gemini_model)
-                                            .hint_text(n2p_cloud::DEFAULT_TEXT_MODEL)
-                                            .desired_width(180.0),
-                                    );
-                                });
-                                ui.checkbox(
-                                    &mut self.settings.cloud_inpaint,
-                                    "複雜背景使用 Gemini 局部無痕去字",
-                                );
-                                if self.settings.gemini_api_key.trim().is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "請輸入 Gemini API Key，否則無法開始雲端轉換。",
-                                        )
-                                        .color(WARN),
-                                    );
-                                }
-                            });
-                        } else {
-                            self.settings.cloud_inpaint = false;
-                        }
-                    }
                 });
                 ui.add_space(6.0);
                 ui.label(RichText::new("模型").strong());
@@ -724,7 +647,7 @@ impl App {
                 let label = format!("開始轉換（{count} 份）");
                 if ui
                     .add_enabled(
-                        count > 0 && !self.fetching && !self.settings.cloud_missing_key(),
+                        count > 0 && !self.fetching,
                         egui::Button::new(RichText::new(label).strong()),
                     )
                     .clicked()

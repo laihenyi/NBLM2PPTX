@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# 只有命令列程式啟用：使用者明確下了 `--cloud-*` 旗標，視同同意（`Consent::from_command_line_flag`）。
+cli = []
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
