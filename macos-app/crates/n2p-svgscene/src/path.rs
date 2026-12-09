@@ -87,7 +87,7 @@ pub(crate) fn parse_transform(text: &str) -> Option<Affine> {
             break;
         }
         let open = rest.find('(')?;
-        let close = rest.find(')')?;
+        let close = open + rest[open..].find(')')?;
         let name = rest[..open].trim();
         let args = numbers(&rest[open + 1..close]);
         let m = match (name, args.as_slice()) {
@@ -500,6 +500,12 @@ pub(crate) fn cmds_bbox(cmds: &[PathCmd]) -> Option<(f64, f64, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_paren_before_open_is_rejected_not_panicking() {
+        assert_eq!(parse_transform("translate)10("), None);
+        assert_eq!(parse_transform("scale(2) translate)1("), None);
+    }
 
     #[test]
     fn compact_numbers_split_correctly() {

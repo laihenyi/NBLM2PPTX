@@ -951,37 +951,65 @@ pub fn parse(svg: &str) -> Result<Scene, SceneError> {
     };
 
     let mut layers: Vec<Layer> = Vec::new();
-    let mut root_layer: Option<usize> = None;
+    // 上一個圖層是否為散落形狀合成的層（相鄰的散落形狀併在一起）。
+    let mut scattered_open = false;
     for (index, child) in root.elements().enumerate() {
         match child.name.as_str() {
-            "g" => {
-                let mut items = Vec::new();
-                walk(&doc, child, &base, &mut items)?;
-                layers.push(Layer {
-                    id: child
-                        .attr("id")
-                        .map_or_else(|| format!("g{index}"), str::to_owned),
-                    items,
-                });
-            }
             "defs" | "style" | "clipPath" | "linearGradient" | "radialGradient" | "filter"
-            | "title" | "desc" | "metadata" => {}
-            _ => {
-                let mut items = Vec::new();
-                walk(&doc, child, &base, &mut items)?;
+            | "title" | "desc" | "metadata" => continue,
+            _ => {}
+        }
+        let mut items = Vec::new();
+        walk(&doc, child, &base, &mut items)?;
+        match child.name.as_str() {
+            "g" => {
+                let id = child
+                    .attr("id")
+                    .map_or_else(|| format!("g{index}"), str::to_owned);
+                layers.push(Layer { id, items });
+                scattered_open = false;
+            }
+            // 頂層的 `use` 通常引用一個物件群組：自成一層，沿用被引用的 id。
+            "use" => {
                 if items.is_empty() {
                     continue;
                 }
-                let slot = *root_layer.get_or_insert_with(|| {
-                    layers.push(Layer {
-                        id: "root".into(),
-                        items: Vec::new(),
-                    });
-                    layers.len() - 1
+                let target = child
+                    .href()
+                    .and_then(|h| h.strip_prefix('#'))
+                    .map_or_else(|| format!("use{index}"), str::to_owned);
+                layers.push(Layer {
+                    id: unique_id(&layers, target),
+                    items,
                 });
-                layers[slot].items.extend(items);
+                scattered_open = false;
+            }
+            _ => {
+                if items.is_empty() {
+                    continue;
+                }
+                if scattered_open && let Some(last) = layers.last_mut() {
+                    last.items.extend(items);
+                } else {
+                    layers.push(Layer {
+                        id: unique_id(&layers, format!("root{index}")),
+                        items,
+                    });
+                    scattered_open = true;
+                }
             }
         }
     }
     Ok(Scene { view_box, layers })
+}
+
+/// 圖層 id 重複時加上 `-2`、`-3`……
+fn unique_id(layers: &[Layer], id: String) -> String {
+    if !layers.iter().any(|l| l.id == id) {
+        return id;
+    }
+    (2..)
+        .map(|n| format!("{id}-{n}"))
+        .find(|candidate| !layers.iter().any(|l| &l.id == candidate))
+        .expect("無窮序列必有未使用的 id")
 }

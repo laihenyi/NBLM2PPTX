@@ -192,6 +192,31 @@ pub(crate) fn build_scene_page(
     }
 }
 
+/// 只含指定幾行的 Vision 區塊（外框取這幾行的聯集）；行都沒有外框時回傳 `None`。
+fn sub_block(block: &n2p_layout::Block, lines: &[usize]) -> Option<n2p_layout::Block> {
+    let picked: Vec<n2p_layout::Line> = lines
+        .iter()
+        .filter_map(|&i| block.lines.get(i).cloned())
+        .collect();
+    let bbox = picked.iter().filter_map(|l| l.bbox).reduce(|a, b| {
+        BBox::new(
+            a.left.min(b.left),
+            a.top.min(b.top),
+            a.right.max(b.right),
+            a.bottom.max(b.bottom),
+        )
+    })?;
+    let mut sub = block.clone();
+    sub.bbox = bbox;
+    sub.text = picked
+        .iter()
+        .map(|l| l.text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    sub.lines = picked;
+    Some(sub)
+}
+
 /// 計算一頁的所有輸出（不寫入簡報）。品質檢查不過時回傳 [`Nb3Fallback`]。
 fn plan_scene_page(
     input: &PageInput<'_>,
@@ -231,8 +256,16 @@ fn plan_scene_page(
     let mut skipped_text = 0usize;
     for anchored in text::anchor_texts(scene, layout, smap.sx, smap.sy, env.scale) {
         if anchored.source == TextSource::VisionOnly {
-            vision_only_blocks.insert(anchored.item_index);
-            let block = &layout.blocks[anchored.item_index];
+            let whole = &layout.blocks[anchored.item_index];
+            // 只補區塊中幾行時，區塊仍留在下方的擦字迴圈（已配對的行也要擦）。
+            let part = anchored
+                .block_lines
+                .as_deref()
+                .and_then(|lines| sub_block(whole, lines));
+            if part.is_none() {
+                vision_only_blocks.insert(anchored.item_index);
+            }
+            let block = part.as_ref().unwrap_or(whole);
             match build_text_box_and_erase(image, block, image_scale, env) {
                 Some((mut text_box, erases)) => {
                     text_box.name = format!("NB3_vision_text_{}", vision_texts.len() + 1);
@@ -1040,6 +1073,7 @@ mod tests {
             }],
             anchor: TextAnchor::Start,
             on_path: None,
+            rot_deg: 0.0,
         })
     }
 
@@ -1546,6 +1580,7 @@ mod tests {
             align: n2p_ooxml::Align::Left,
             letter_spacing_pt: 0.0,
             rot_deg: 0.0,
+            block_lines: None,
             source: TextSource::Matched,
         };
         let tb = text_box_from(&anchored, &test_env(), &[]);
@@ -1620,6 +1655,37 @@ mod tests {
             let p = plan.background.pixel(x, 290);
             assert!(near_grey(p, 200), "({x},290) = {p:?}");
         }
+    }
+
+    #[test]
+    fn partly_matched_block_adds_only_its_missing_line() {
+        // Vision 把兩行併成一個區塊，SVG 只有第一行：補上的 Vision 文字框只放第二行，不重複第一行。
+        let scene = Scene {
+            view_box: (0.0, 0.0, 960.0, 540.0),
+            layers: vec![
+                bg_layer(),
+                layer("t", vec![text("第一行是很長的標題文字", 100.0, 100.0)]),
+            ],
+        };
+        // 文字涵蓋率 11/13，高於門檻。
+        let layout = LayoutPage {
+            size_pt: (960.0, 540.0),
+            blocks: vec![crate::nb3::text::tests::multi_line_block(&[
+                ("第一行是很長的標題文字", 100, 72, 452, 104),
+                ("漏字", 100, 120, 164, 152),
+            ])],
+            ..Default::default()
+        };
+        let image = RgbImage::filled(960, 540, [200, 200, 200]);
+        let input = PageInput {
+            layout: &layout,
+            image: &image,
+            scene: Some(&scene),
+        };
+        let plan =
+            plan_scene_page(&input, &scene, &test_env(), &BuildOptions::default(), None).unwrap();
+        let texts: Vec<&str> = plan.vision_texts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, vec!["漏字"]);
     }
 
     #[test]

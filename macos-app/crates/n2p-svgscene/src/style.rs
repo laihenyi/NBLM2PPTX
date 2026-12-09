@@ -201,6 +201,9 @@ pub(crate) fn parse_color(raw: &str) -> Option<ColorVal> {
         return Some(ColorVal::Url(inner.trim_start_matches('#').to_owned()));
     }
     if let Some(hex) = lower.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         let expand = |s: &str| -> Option<Vec<u8>> {
             s.chars()
                 .map(|c| c.to_digit(16).map(|d| (d * 17) as u8))
@@ -344,6 +347,12 @@ mod tests {
         let rules = parse_css("@font-face{font-family:X;src:url(a.woff)} text{font-size:10px}");
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].selectors[0].tag.as_deref(), Some("text"));
+    }
+
+    #[test]
+    fn non_ascii_hex_color_is_rejected_not_panicking() {
+        assert_eq!(parse_color("#aé123"), None);
+        assert_eq!(parse_color("#é"), None);
     }
 
     #[test]

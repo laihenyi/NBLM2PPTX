@@ -9,7 +9,8 @@ pub struct Scene {
     pub layers: Vec<Layer>,
 }
 
-/// 一個圖層：根 `<svg>` 的直接 `<g>` 子節點；散落在根層的項目歸入 id 為 `"root"` 的圖層。
+/// 一個圖層：根 `<svg>` 的直接 `<g>` 子節點。根層的 `<use>` 自成一層（id 取被引用的元素）；
+/// 相鄰的散落形狀併成一層（id 為 `root{序號}`），維持文件順序。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
     pub id: String,
@@ -145,6 +146,9 @@ pub struct TextItem {
     pub anchor: TextAnchor,
     /// 沿路徑排列的文字（`textPath`）；此時 `lines` 只有一行，x 與 y 為 0。
     pub on_path: Option<Vec<PathCmd>>,
+    /// 文字基線相對水平的角度（度，順時針為正），取自 `transform` 的旋轉分量；
+    /// 各行起點（`x`、`y`）是旋轉中心。沿路徑文字為 0（角度由路徑決定）。
+    pub rot_deg: f64,
 }
 
 /// 一行文字。`y` 是基線。

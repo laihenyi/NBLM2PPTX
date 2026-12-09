@@ -46,6 +46,8 @@ pub(crate) struct AnchoredText {
     pub align: Align,
     pub letter_spacing_pt: f64,
     pub rot_deg: f64,
+    /// VisionOnly 時只輸出區塊內這幾行（`block.lines` 的索引）；`None` 為整個區塊。
+    pub block_lines: Option<Vec<usize>>,
     pub source: TextSource,
 }
 
@@ -92,7 +94,7 @@ struct SvgLine {
     norm: String,
     rect: Rect,
     size_pt: f64,
-    /// 沿路徑文字（`textPath`）的旋轉角度；一般文字為 `None`。
+    /// 旋轉文字（`textPath` 或 `transform` 旋轉）的角度；水平文字為 `None`。
     rot_deg: Option<f64>,
 }
 
@@ -102,6 +104,8 @@ const PATH_SIZE_TRUST: (f64, f64) = (0.5, 2.0);
 
 struct VisionLine {
     block: usize,
+    /// `block.lines` 的索引；區塊沒有逐行外框時為 `None`（整個區塊算一行）。
+    line: Option<usize>,
     norm: String,
     rect: Rect,
     /// 這一行的字級（pt）。
@@ -186,6 +190,68 @@ fn line_text(line: &TextLine) -> String {
 }
 
 /// SVG 一行文字的外框（pt）。寬度以全形單位估算。
+/// 一行文字的估計寬度（場景單位）。
+fn line_width(line: &TextLine) -> f64 {
+    line.runs
+        .iter()
+        .map(|r| {
+            fontsize::full_width_units(&r.text) * r.size
+                + r.letter_spacing * r.text.chars().count() as f64
+        })
+        .sum()
+}
+
+/// 小於這個角度（度）的 `transform` 旋轉視為水平。
+const MIN_TEXT_ROTATION_DEG: f64 = 0.5;
+
+/// 以 `transform` 旋轉的一行：回傳未旋轉的外框（中心是文字繞起點旋轉後的位置）與字級（pt）。
+fn rotated_line_rect(
+    line: &TextLine,
+    anchor: TextAnchor,
+    rot_deg: f64,
+    scene: &Scene,
+    sx: f64,
+    sy: f64,
+) -> Option<(Rect, f64)> {
+    let size = line.runs.first()?.size;
+    let width = line_width(line);
+    let x0 = match anchor {
+        TextAnchor::Start => 0.0,
+        TextAnchor::Middle => -width / 2.0,
+        TextAnchor::End => -width,
+    };
+    // 起點座標系中的外框中心，再繞起點旋轉。
+    let (lx, ly) = (x0 + width / 2.0, (DESCENT_EM - ASCENT_EM) * size / 2.0);
+    let (s, c) = rot_deg.to_radians().sin_cos();
+    let (cx, cy) = (line.x + lx * c - ly * s, line.y + lx * s + ly * c);
+    let (ox, oy, _, _) = scene.view_box;
+    let (cx, cy) = ((cx - ox) * sx, (cy - oy) * sy);
+    let k = (sx + sy) / 2.0;
+    let (hw, hh) = (width * k / 2.0, (ASCENT_EM + DESCENT_EM) * size * k / 2.0);
+    Some((Rect::ltrb(cx - hw, cy - hh, cx + hw, cy + hh), size * k))
+}
+
+/// 同角度的旋轉外框在文字方向的座標系中取聯集，回傳未旋轉的外框（中心換回投影片座標）。
+fn union_rotated(rects: impl Iterator<Item = Rect>, rot_deg: f64) -> Option<Rect> {
+    let (s, c) = rot_deg.to_radians().sin_cos();
+    let mut acc: Option<Rect> = None;
+    for r in rects {
+        let (x, y) = center(&r);
+        let (lx, ly) = (x * c + y * s, -x * s + y * c);
+        let (hw, hh) = (r.width_pt() / 2.0, r.height_pt() / 2.0);
+        let local = Rect::ltrb(lx - hw, ly - hh, lx + hw, ly + hh);
+        acc = Some(match acc {
+            Some(a) => union(a, &local),
+            None => local,
+        });
+    }
+    let a = acc?;
+    let (lx, ly) = center(&a);
+    let (x, y) = (lx * c - ly * s, lx * s + ly * c);
+    let (hw, hh) = (a.width_pt() / 2.0, a.height_pt() / 2.0);
+    Some(Rect::ltrb(x - hw, y - hh, x + hw, y + hh))
+}
+
 fn svg_line_rect(
     line: &TextLine,
     anchor: TextAnchor,
@@ -195,14 +261,7 @@ fn svg_line_rect(
 ) -> Option<(Rect, f64)> {
     let first = line.runs.first()?;
     let size = first.size;
-    let width: f64 = line
-        .runs
-        .iter()
-        .map(|r| {
-            fontsize::full_width_units(&r.text) * r.size
-                + r.letter_spacing * r.text.chars().count() as f64
-        })
-        .sum();
+    let width = line_width(line);
     let x0 = match anchor {
         TextAnchor::Start => line.x,
         TextAnchor::Middle => line.x - width / 2.0,
@@ -285,14 +344,7 @@ fn path_line_rect(
     sy: f64,
 ) -> Option<(Rect, f64, f64)> {
     let size = line.runs.first()?.size;
-    let width: f64 = line
-        .runs
-        .iter()
-        .map(|r| {
-            fontsize::full_width_units(&r.text) * r.size
-                + r.letter_spacing * r.text.chars().count() as f64
-        })
-        .sum();
+    let width = line_width(line);
     let ((cx, cy), rot) = path_midpoint(cmds, scene, sx, sy)?;
     let k = (sx + sy) / 2.0;
     let (hw, hh) = (width * k / 2.0, (ASCENT_EM + DESCENT_EM) * size * k / 2.0);
@@ -385,6 +437,10 @@ pub(crate) fn anchor_texts(
                 let placed = match &t.on_path {
                     Some(cmds) => path_line_rect(line, cmds, scene, sx, sy)
                         .map(|(rect, size_pt, rot)| (rect, size_pt, Some(rot))),
+                    None if t.rot_deg.abs() >= MIN_TEXT_ROTATION_DEG => {
+                        rotated_line_rect(line, t.anchor, t.rot_deg, scene, sx, sy)
+                            .map(|(rect, size_pt)| (rect, size_pt, Some(t.rot_deg)))
+                    }
                     None => svg_line_rect(line, t.anchor, scene, sx, sy)
                         .map(|(rect, size_pt)| (rect, size_pt, None)),
                 };
@@ -408,7 +464,7 @@ pub(crate) fn anchor_texts(
     for &(bi, block) in &blocks {
         let before = vision_lines.len();
         let sizes = vision_line_sizes(block, layout_scale);
-        for (line, &size_pt) in block.lines.iter().zip(&sizes) {
+        for (li, (line, &size_pt)) in block.lines.iter().zip(&sizes).enumerate() {
             let (Some(b), text) = (line.bbox, line.text()) else {
                 continue;
             };
@@ -417,6 +473,7 @@ pub(crate) fn anchor_texts(
             }
             vision_lines.push(VisionLine {
                 block: bi,
+                line: Some(li),
                 norm: normalize(&text),
                 rect: scale_bbox(b, layout_scale),
                 size_pt,
@@ -425,6 +482,7 @@ pub(crate) fn anchor_texts(
         if vision_lines.len() == before {
             vision_lines.push(VisionLine {
                 block: bi,
+                line: None,
                 norm: normalize(&block_text(block)),
                 rect: scale_bbox(block.bbox, layout_scale),
                 size_pt: crate::estimate_font_size(block, layout_scale),
@@ -479,8 +537,11 @@ pub(crate) fn anchor_texts(
             continue;
         };
         if let Some(rot) = svg_lines[first_k].rot_deg {
-            // 沿路徑文字：位置與角度取自路徑；Vision 字級在可信範圍內才採用。
+            // 旋轉文字（沿路徑或 transform 旋轉）：位置與角度取自 SVG；Vision 字級在可信範圍內才採用
+            //（Vision 外框是旋轉文字的軸對齊外接矩形，字級容易高估）。
             let base = &svg_lines[first_k];
+            let base_rect =
+                union_rotated(mine.iter().map(|&k| svg_lines[k].rect), rot).unwrap_or(base.rect);
             let svg_size = base.size_pt * page_ratio;
             let vision_size = svg_match[first_k]
                 .map(|vi| vision_lines[vi].size_pt)
@@ -498,14 +559,14 @@ pub(crate) fn anchor_texts(
                     .map(line_text)
                     .filter(|l| !l.is_empty())
                     .collect(),
-                rect: scale_about_center(base.rect, font_size_pt / base.size_pt.max(f64::EPSILON)),
+                rect: scale_about_center(base_rect, font_size_pt / base.size_pt.max(f64::EPSILON)),
                 font_size_pt,
                 line_sizes_pt: vec![font_size_pt],
                 // Vision 讀到時由 Vision 的去字遮罩擦；讀不到才依路徑上的外框擦。
                 erase_areas: if vision_size.is_some() {
                     Vec::new()
                 } else {
-                    vec![(base.rect, rot)]
+                    vec![(base_rect, rot)]
                 },
                 rgb: run.map_or([0, 0, 0], |r| r.fill),
                 family: run.and_then(|r| r.family.clone()),
@@ -513,6 +574,7 @@ pub(crate) fn anchor_texts(
                 align: Align::Center,
                 letter_spacing_pt: run.map_or(0.0, |r| r.letter_spacing * (sx + sy) / 2.0),
                 rot_deg: rot,
+                block_lines: None,
                 source: if vision_size.is_some() {
                     TextSource::Matched
                 } else {
@@ -576,6 +638,7 @@ pub(crate) fn anchor_texts(
             align: align_of(t.anchor),
             letter_spacing_pt: run.map_or(0.0, |r| r.letter_spacing * sx),
             rot_deg: 0.0,
+            block_lines: None,
             source,
         });
     }
@@ -607,8 +670,60 @@ pub(crate) fn anchor_texts(
             align: Align::Left,
             letter_spacing_pt: 0.0,
             rot_deg: 0.0,
+            block_lines: None,
             source: TextSource::VisionOnly,
         });
+    }
+
+    // 部分配對的 Vision 區塊整個會被擦字：沒配對、也不在 SVG 文字框底下的行，
+    // 連續的併成一個 Vision 文字框，否則這些字會從頁面消失。
+    for &(bi, block) in &blocks {
+        let mine: Vec<(&VisionLine, bool)> = vision_lines
+            .iter()
+            .zip(vision_taken.iter().copied())
+            .filter(|(v, _)| v.block == bi)
+            .collect();
+        if !mine.iter().any(|(_, taken)| *taken) {
+            continue;
+        }
+        let mut groups: Vec<Vec<(usize, &VisionLine)>> = Vec::new();
+        let mut group: Vec<(usize, &VisionLine)> = Vec::new();
+        for (v, taken) in mine {
+            match v.line {
+                Some(li) if !taken && !absorbed(&v.rect, &svg_bounds) => group.push((li, v)),
+                _ => {
+                    if !group.is_empty() {
+                        groups.push(std::mem::take(&mut group));
+                    }
+                }
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        for g in groups {
+            let Some(rect) = g.iter().map(|(_, v)| v.rect).reduce(|a, r| union(a, &r)) else {
+                continue;
+            };
+            let line_sizes_pt: Vec<f64> = g.iter().map(|(_, v)| v.size_pt).collect();
+            out.push(AnchoredText {
+                layer_index: usize::MAX,
+                item_index: bi,
+                lines: g.iter().map(|(li, _)| block.lines[*li].text()).collect(),
+                rect,
+                font_size_pt: line_sizes_pt[0],
+                line_sizes_pt,
+                erase_areas: Vec::new(),
+                rgb: [0, 0, 0],
+                family: None,
+                bold: false,
+                align: Align::Left,
+                letter_spacing_pt: 0.0,
+                rot_deg: 0.0,
+                block_lines: Some(g.iter().map(|(li, _)| *li).collect()),
+                source: TextSource::VisionOnly,
+            });
+        }
     }
     out
 }
@@ -669,6 +784,7 @@ pub(crate) mod tests {
             }],
             anchor: TextAnchor::Start,
             on_path: None,
+            rot_deg: 0.0,
         }
     }
 
@@ -835,6 +951,35 @@ pub(crate) mod tests {
         t
     }
 
+    /// `transform` 旋轉的文字：輸出帶角度的文字框，中心是文字繞起點旋轉後的真正中心。
+    #[test]
+    fn rotated_text_becomes_a_rotated_box_around_its_true_center() {
+        let mut item = text_item("旋轉標籤", 100.0, 200.0, 20.0);
+        item.rot_deg = 90.0;
+        let out = anchor_texts(&scene(vec![item]), &layout(vec![]), 1.0, 1.0, 1.0);
+        assert_eq!(out.len(), 1);
+        let a = &out[0];
+        assert!((a.rot_deg - 90.0).abs() < 1e-9, "{}", a.rot_deg);
+        // 未旋轉時中心在起點右方 w/2、基線上方 (ASCENT-DESCENT)/2 em；轉 90° 後落在起點下方、右方。
+        let w = fontsize::full_width_units("旋轉標籤") * 20.0;
+        let (cx, cy) = center(&a.rect);
+        let expect = (
+            100.0 + (ASCENT_EM - DESCENT_EM) * 20.0 / 2.0,
+            200.0 + w / 2.0,
+        );
+        assert!(
+            (cx - expect.0).abs() < 1e-6 && (cy - expect.1).abs() < 1e-6,
+            "({cx},{cy}) vs {expect:?}"
+        );
+        assert!(
+            a.rect.width_pt() > a.rect.height_pt(),
+            "文字框沿文字方向較寬"
+        );
+        // 沒有 Vision 配對：依旋轉外框擦字。
+        assert_eq!(a.erase_areas.len(), 1);
+        assert!((a.erase_areas[0].1 - 90.0).abs() < 1e-9);
+    }
+
     #[test]
     fn text_path_label_sits_at_path_midpoint_with_tangent() {
         use n2p_svgscene::PathCmd::{LineTo, MoveTo};
@@ -895,7 +1040,7 @@ pub(crate) mod tests {
         );
     }
     /// 一個 Vision 區塊含多行，每行各有外框。
-    fn multi_line_block(lines: &[(&str, i64, i64, i64, i64)]) -> Block {
+    pub(crate) fn multi_line_block(lines: &[(&str, i64, i64, i64, i64)]) -> Block {
         let l = lines.iter().map(|x| x.1).min().unwrap();
         let t = lines.iter().map(|x| x.2).min().unwrap();
         let r = lines.iter().map(|x| x.3).max().unwrap();
@@ -914,6 +1059,34 @@ pub(crate) mod tests {
             })
             .collect();
         block
+    }
+
+    /// Vision 區塊三行、SVG 只有前兩行：區塊照樣擦字，第三行要另外輸出 Vision 文字框，不能消失。
+    #[test]
+    fn unmatched_line_in_a_partly_matched_block_gets_its_own_box() {
+        let s = scene(vec![
+            text_item("第一行文字", 100.0, 100.0, 30.0),
+            text_item("第二行文字", 100.0, 140.0, 30.0),
+        ]);
+        let l = layout(vec![multi_line_block(&[
+            ("第一行文字", 100, 74, 250, 104),
+            ("第二行文字", 100, 114, 250, 144),
+            ("漏掉的一行", 100, 154, 250, 184),
+        ])]);
+        let out = anchor_texts(&s, &l, 1.0, 1.0, 1.0);
+        let extra: Vec<_> = out
+            .iter()
+            .filter(|a| a.source == TextSource::VisionOnly)
+            .collect();
+        assert_eq!(extra.len(), 1, "{out:#?}");
+        assert_eq!(extra[0].lines, vec!["漏掉的一行".to_owned()]);
+        assert_eq!(extra[0].item_index, 0);
+        assert_eq!(extra[0].block_lines.as_deref(), Some(&[2usize][..]));
+        assert!(
+            rect_eq(&extra[0].rect, 100.0, 154.0, 250.0, 184.0),
+            "{:?}",
+            extra[0].rect
+        );
     }
 
     #[test]

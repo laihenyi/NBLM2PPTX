@@ -236,6 +236,12 @@ pub(crate) fn build_text(doc: &Doc<'_>, el: &El, ctx: &Ctx) -> Option<TextItem> 
     Some(TextItem {
         lines,
         anchor,
+        rot_deg: if b.on_path.is_some() {
+            0.0
+        } else {
+            // x 軸經 transform 後的方向即基線方向（斜切只動 y 軸，不影響）。
+            ctx.tf.b.atan2(ctx.tf.a).to_degrees()
+        },
         on_path: b.on_path,
     })
 }

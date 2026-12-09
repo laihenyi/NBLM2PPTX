@@ -31,6 +31,40 @@ fn approx(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-6
 }
 
+/// 頂層散落元素（`use`、形狀）依文件順序各自成層，不併到第一個散落元素的位置。
+#[test]
+fn scattered_root_elements_keep_document_order() {
+    let s = scene("scattered_root.svg");
+    let ids: Vec<&str> = s.layers.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["bg", "obj-a", "card", "obj-b", "obj-b-2", "root6"]
+    );
+    // 相鄰的散落形狀併成同一層
+    assert_eq!(s.layers[5].items.len(), 2);
+}
+
+/// `transform` 的旋轉分量記在文字上，起點是旋轉中心（斜切不影響角度）。
+#[test]
+fn rotated_text_reports_its_angle() {
+    let s = parse(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+  <g id="a">
+    <text x="100" y="50" font-size="10" transform="rotate(-12, 100, 50)">左傾</text>
+    <text x="40" y="60" font-size="10" text-anchor="middle" transform="translate(40, 60) rotate(17) skewX(-4) translate(-40, -60)">右傾</text>
+    <text x="10" y="20" font-size="10">水平</text>
+  </g>
+</svg>"##,
+    )
+    .expect("解析");
+    let t = texts(&s);
+    assert!((t[0].rot_deg + 12.0).abs() < 1e-9, "{}", t[0].rot_deg);
+    assert!(approx(t[0].lines[0].x, 100.0) && approx(t[0].lines[0].y, 50.0));
+    assert!((t[1].rot_deg - 17.0).abs() < 1e-9, "{}", t[1].rot_deg);
+    assert!(approx(t[1].lines[0].x, 40.0) && approx(t[1].lines[0].y, 60.0));
+    assert!(t[2].rot_deg.abs() < 1e-9, "{}", t[2].rot_deg);
+}
+
 #[test]
 fn layers_follow_top_level_groups_in_order() {
     let s = scene("layers.svg");
@@ -43,7 +77,7 @@ fn layers_follow_top_level_groups_in_order() {
 fn items_outside_top_level_groups_go_to_root_layer() {
     let s = scene("loose_items.svg");
     let ids: Vec<&str> = s.layers.iter().map(|l| l.id.as_str()).collect();
-    assert_eq!(ids, ["root", "top"]);
+    assert_eq!(ids, ["root0", "top"]);
     // 沒有 viewBox 時用 width/height。
     assert_eq!(s.view_box, (0.0, 0.0, 200.0, 100.0));
 }
