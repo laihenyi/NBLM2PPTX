@@ -18,9 +18,13 @@ OUT_ZIP="$ROOT/dist/NBLM2PPTX-notarized.zip"
 
 fail() { echo "error: $*" >&2; exit 1; }
 
+# 先刪掉上一次的產物：這次任何一步失敗，dist/ 都不會留下可上傳的舊版 zip。
+rm -f "$OUT_ZIP"
+
 [[ -d "$APP" && -f "$APP/Contents/Info.plist" ]] ||
   fail "找不到 ${APP}，先執行 ./scripts/package-macos-app.sh --developer-id"
-SIGNATURE="$(codesign -dvv "$APP" 2>&1)"
+# 未簽章時 codesign 回傳非零；加 || true 才會走到下面的說明，而不是被 set -e 靜默中止。
+SIGNATURE="$(codesign -dvv "$APP" 2>&1 || true)"
 [[ "$SIGNATURE" == *"Authority=Developer ID Application"* ]] ||
   fail "$APP 不是 Developer ID 簽章，先執行 ./scripts/package-macos-app.sh --developer-id"
 [[ "$SIGNATURE" == *"(runtime)"* ]] ||
