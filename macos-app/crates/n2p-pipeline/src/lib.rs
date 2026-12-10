@@ -56,24 +56,12 @@ pub enum Error {
 
     #[error("已取消")]
     Cancelled,
-
-    /// 取消時已有收到回應（已計費）的 NB3 呼叫；內容是花費說明。
-    #[error("已取消；{0}")]
-    CancelledAfterSpend(String),
 }
 
 impl Error {
-    /// 使用者取消（不論取消前有沒有花費）。
+    /// 使用者取消。
     pub fn is_cancelled(&self) -> bool {
-        matches!(self, Error::Cancelled | Error::CancelledAfterSpend(_))
-    }
-
-    /// 取消前已發生的 NB3 花費說明。
-    pub fn spend_note(&self) -> Option<&str> {
-        match self {
-            Error::CancelledAfterSpend(note) => Some(note),
-            _ => None,
-        }
+        matches!(self, Error::Cancelled)
     }
 }
 
@@ -213,7 +201,7 @@ const WIDENED_REASON: &str = "widescreen: 頁面補白成 16:9 後，場景座�
 #[cfg(feature = "cloud")]
 pub const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
-/// PDF 的總頁數（轉換前預估費用用；不點陣化）。
+/// PDF 的總頁數（轉換前確認頁數用；不點陣化）。
 pub fn page_count(pdf: &Path) -> Result<usize> {
     Ok(n2p_pdf::PdfDoc::open(pdf)?.page_count())
 }
@@ -418,14 +406,6 @@ pub(crate) fn convert_with_transport(
         _ => None,
     };
 
-    // 之後取消時要回報 NB3 已發生的花費
-    #[cfg(feature = "cloud")]
-    let spent = cloud_fetched
-        .as_ref()
-        .and_then(|f| cloud_layers::spend_note(&f.usage, &f.prescan_usage));
-    #[cfg(feature = "cloud")]
-    let cancelled = || cloud_layers::cancelled_error(spent.clone());
-    #[cfg(not(feature = "cloud"))]
     let cancelled = || Error::Cancelled;
 
     // ── 2. 版面 ───────────────────────────────────────────────────────────
@@ -1102,16 +1082,15 @@ mod tests {
     }
 
     #[test]
-    fn plain_cancel_has_no_spend_note() {
+    fn cancel_is_recognised() {
         assert!(Error::Cancelled.is_cancelled());
-        assert_eq!(Error::Cancelled.spend_note(), None);
         assert!(!Error::Config("x".into()).is_cancelled());
     }
 
-    /// NB3 已計費後在版面、組頁或寫檔時取消：錯誤帶著花費，且不寫出檔案。
+    /// NB3 已收到回應後在版面、組頁或寫檔時取消：回報取消，且不寫出檔案。
     #[cfg(feature = "cloud")]
     #[test]
-    fn cancelling_after_nb3_spend_reports_it() {
+    fn cancelling_after_nb3_responses_stops_without_writing() {
         use cloud_layers::tests::{FakeTransport, background_only_svg, nb3_response};
         for stop_at in [
             Progress::Layout,
@@ -1131,10 +1110,6 @@ mod tests {
             )
             .unwrap_err();
             assert!(error.is_cancelled(), "{stop_at:?}：{error}");
-            assert!(
-                error.spend_note().is_some_and(|n| n.contains("US$")),
-                "{stop_at:?}：{error}"
-            );
             assert!(!out.exists(), "{stop_at:?}：取消後不該寫出檔案");
         }
     }

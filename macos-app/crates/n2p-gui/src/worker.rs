@@ -34,8 +34,7 @@ pub enum Event {
 pub enum Outcome {
     Done(ConvertReport),
     Failed(String),
-    /// 取消；取消前已有 NB3 花費時附上說明。
-    Cancelled(Option<String>),
+    Cancelled,
 }
 
 /// 依序執行 `jobs`。每送出一個事件就呼叫 `wake`，讓介面立即重畫。
@@ -55,7 +54,7 @@ pub fn spawn(
             if cancel.load(Ordering::Relaxed) {
                 send(Event::Finished {
                     index,
-                    result: Outcome::Cancelled(None),
+                    result: Outcome::Cancelled,
                 });
                 continue;
             }
@@ -114,7 +113,7 @@ fn run(
         },
         Err(error) if error.is_cancelled() => {
             let _ = std::fs::remove_file(&partial);
-            Outcome::Cancelled(error.spend_note().map(str::to_owned))
+            Outcome::Cancelled
         }
         Err(error) => {
             let _ = std::fs::remove_file(&partial);

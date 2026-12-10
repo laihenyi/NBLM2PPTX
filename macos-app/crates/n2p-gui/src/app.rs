@@ -32,8 +32,7 @@ enum Status {
     },
     Skipped(Plan),
     Failed(String),
-    /// 取消；取消前已有 NB3 花費時附上說明。
-    Cancelled(Option<String>),
+    Cancelled,
 }
 
 struct Row {
@@ -63,19 +62,18 @@ pub struct App {
     /// 雲端模式的同意畫面是否開著。
     #[cfg(feature = "cloud")]
     consent_dialog: bool,
-    /// 轉換前的費用確認畫面文字；`Some` 時顯示。
+    /// 轉換前的確認畫面文字；`Some` 時顯示。
     #[cfg(feature = "cloud")]
     confirm: Option<String>,
 }
 
 /// 同意畫面的條目（規格 §6.2；改內容時要換 `n2p_cloud::CONSENT_MARKER` 的版本）。
 #[cfg(feature = "cloud")]
-const CONSENT_LINES: [&str; 6] = [
+const CONSENT_LINES: [&str; 5] = [
     "送出什麼：所選 PDF 每一頁的畫面影像，以及拆解指令。",
     "送給誰：Google Gemini API（generativelanguage.googleapis.com），使用你自己的 API Key，\
      依你與 Google 之間的條款處理。",
     "開發者不會收到這些資料；本 App 沒有自己的伺服器。",
-    "費用由你的 Google 帳號支付。逾時重試可能產生額外費用。",
     "頁面影像與回傳的圖層暫存在本機；超過 7 天的項目會在下次開啟 App 時自動刪除，\
      也可在「進階設定」按「清除雲端快取」立即刪除。",
     "撤回：取消勾選即停止傳送；「刪除金鑰」會從本機移除金鑰。",
@@ -182,7 +180,7 @@ impl App {
         true
     }
 
-    /// 按下「開始轉換」：有頁面要送 NB3 時先顯示費用確認畫面。
+    /// 按下「開始轉換」：有頁面要送 NB3 時先顯示確認畫面。
     fn request_start(&mut self, ctx: &egui::Context) {
         self.message = None;
         if !self.ensure_out_dir() {
@@ -206,7 +204,7 @@ impl App {
         self.start(ctx);
     }
 
-    /// 費用確認畫面的文字；沒有頁面要送出時回傳 `None`。
+    /// 確認畫面的文字；沒有頁面要送出時回傳 `None`。
     #[cfg(feature = "cloud")]
     fn nb3_confirm_text(&self) -> Result<Option<String>, String> {
         let jobs = model::plan_jobs(
@@ -226,10 +224,10 @@ impl App {
         if pages == 0 {
             return Ok(None);
         }
-        let estimate = model::estimate_nb3(pages, self.settings.nb3_mode);
+        let estimate = model::estimate_nb3(pages);
         Ok(Some(format!(
-            "將送出 {pages} 頁到 Google Gemini，預估 US${:.2}–{:.2}、約 {}–{} 分鐘。",
-            estimate.usd_low, estimate.usd_high, estimate.minutes_low, estimate.minutes_high
+            "將送出 {pages} 頁到 Google Gemini，約 {}–{} 分鐘。",
+            estimate.minutes_low, estimate.minutes_high
         )))
     }
 
@@ -301,7 +299,7 @@ impl App {
                             nb3_report: self.nb3_report(&report),
                         },
                         Outcome::Failed(error) => Status::Failed(error),
-                        Outcome::Cancelled(note) => Status::Cancelled(note),
+                        Outcome::Cancelled => Status::Cancelled,
                     }
                 }
                 Event::Idle => {
@@ -385,7 +383,7 @@ impl App {
 }
 
 impl App {
-    /// 同意畫面或費用確認畫面開著。
+    /// 同意畫面或確認畫面開著。
     fn dialog_open(&self) -> bool {
         #[cfg(feature = "cloud")]
         return self.consent_dialog || self.confirm.is_some();
@@ -714,16 +712,8 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.label("拆解細度");
-                    ui.radio_value(
-                        &mut self.settings.nb3_mode,
-                        LayersMode::Standard,
-                        "標準（約 US$0.5／頁）",
-                    );
-                    ui.radio_value(
-                        &mut self.settings.nb3_mode,
-                        LayersMode::Fine,
-                        "精細（約 US$0.6–1.0／頁）",
-                    );
+                    ui.radio_value(&mut self.settings.nb3_mode, LayersMode::Standard, "標準");
+                    ui.radio_value(&mut self.settings.nb3_mode, LayersMode::Fine, "精細");
                 });
                 if self.mode == OutputMode::Standard {
                     ui.label(
@@ -740,7 +730,7 @@ impl App {
                 });
             }
             ui.label(
-                RichText::new("⚠ 需要已開通計費的 Google 帳號；費用由你的帳號支付。")
+                RichText::new("⚠ 需要已開通計費的 Google 帳號。")
                     .weak()
                     .size(12.0),
             );
@@ -761,7 +751,7 @@ impl App {
         });
     }
 
-    /// 轉換前的費用確認：再按一次「開始轉換」才送出。
+    /// 轉換前的確認：再按一次「開始轉換」才送出。
     #[cfg(feature = "cloud")]
     fn confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(text) = self.confirm.clone() else {
@@ -770,7 +760,6 @@ impl App {
         let modal = egui::Modal::new(egui::Id::new("nb3-confirm")).show(ctx, |ui| {
             ui.set_max_width(480.0);
             ui.label(RichText::new(text).strong());
-            ui.label("已快取的頁面不另計費；逾時重試可能產生額外費用。");
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let start = ui.button(RichText::new("開始轉換").strong()).clicked();
@@ -960,12 +949,9 @@ impl App {
                             ui.label(name);
                             ui.label(RichText::new(error).color(ERROR));
                         }
-                        Status::Cancelled(note) => {
+                        Status::Cancelled => {
                             ui.label(RichText::new("已取消").color(WARN));
                             ui.label(name);
-                            if let Some(note) = note {
-                                ui.label(RichText::new(note).weak());
-                            }
                         }
                     }
                 });

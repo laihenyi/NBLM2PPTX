@@ -187,7 +187,7 @@ pub fn key_looks_valid(key: &str) -> bool {
     !key.is_empty() && !key.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// 拖入的 PDF 何時加入清單：轉換中或有對話框（同意、費用確認）開著時不加入。
+/// 拖入的 PDF 何時加入清單：轉換中或有對話框（同意、確認）開著時不加入。
 pub fn accepts_dropped_files(running: bool, dialog_open: bool) -> bool {
     !running && !dialog_open
 }
@@ -281,27 +281,19 @@ pub fn add_pdfs(list: &mut Vec<PathBuf>, incoming: impl IntoIterator<Item = Path
     added
 }
 
-/// NB3 每頁費用與時間的預估。
+/// NB3 處理時間的預估。
 #[cfg(feature = "cloud")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Nb3Estimate {
-    pub usd_low: f64,
-    pub usd_high: f64,
     pub minutes_low: u32,
     pub minutes_high: u32,
 }
 
-/// 預估 `pages` 頁的 NB3 費用與時間：每 3 頁一批同時處理，一批約 90–330 秒。
+/// 預估 `pages` 頁的 NB3 處理時間：每 3 頁一批同時處理，一批約 90–330 秒。
 #[cfg(feature = "cloud")]
-pub fn estimate_nb3(pages: usize, mode: n2p_cloud::LayersMode) -> Nb3Estimate {
-    let (low, high) = match mode {
-        n2p_cloud::LayersMode::Standard => (0.35, 0.62),
-        n2p_cloud::LayersMode::Fine => (0.6, 1.0),
-    };
+pub fn estimate_nb3(pages: usize) -> Nb3Estimate {
     let batches = pages.div_ceil(3) as u32;
     Nb3Estimate {
-        usd_low: pages as f64 * low,
-        usd_high: pages as f64 * high,
         minutes_low: (batches * 90).div_ceil(60),
         minutes_high: (batches * 330).div_ceil(60),
     }
@@ -464,7 +456,7 @@ impl JobProgress {
 #[cfg(feature = "cloud")]
 const STANDARD_MODE_DISCLOSURE: &str = "標準模式對分格漫畫拆得較粗：格內人物可能留在整格圖裡。";
 
-/// 完成後的 NB3 報告：用了哪些頁、退回原因、費用與已知限制。
+/// 完成後的 NB3 報告：用了哪些頁、退回原因與已知限制。
 #[cfg(feature = "cloud")]
 pub fn nb3_report_lines(
     summary: &n2p_pipeline::Nb3Summary,
@@ -478,16 +470,6 @@ pub fn nb3_report_lines(
     }];
     for (page, reason) in &summary.fallbacks {
         lines.push(format!("退回本機 p{page}：{reason}"));
-    }
-    lines.push(format!(
-        "費用約 US${:.4}（只計入已收到回應的呼叫；逾時或中斷的呼叫可能另有計費）",
-        summary.cost_usd
-    ));
-    if summary.prescan_input_tokens + summary.prescan_output_tokens > 0 {
-        lines.push(format!(
-            "精細模式預掃 token：輸入 {}、輸出 {}（另計，未含在上方費用）",
-            summary.prescan_input_tokens, summary.prescan_output_tokens
-        ));
     }
     if mode == n2p_cloud::LayersMode::Standard {
         lines.push(STANDARD_MODE_DISCLOSURE.to_owned());
@@ -693,17 +675,10 @@ mod tests {
 
     #[cfg(feature = "cloud")]
     #[test]
-    fn estimate_scales_with_pages_and_mode() {
-        use n2p_cloud::LayersMode;
-        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        let standard = estimate_nb3(10, LayersMode::Standard);
-        assert!(close(standard.usd_low, 3.5) && close(standard.usd_high, 6.2));
-        assert_eq!((standard.minutes_low, standard.minutes_high), (6, 22));
-        let fine = estimate_nb3(10, LayersMode::Fine);
-        assert!(close(fine.usd_low, 6.0) && close(fine.usd_high, 10.0));
-        let none = estimate_nb3(0, LayersMode::Standard);
-        assert_eq!(none.usd_low, 0.0);
-        assert_eq!(none.usd_high, 0.0);
+    fn estimate_scales_with_pages() {
+        let ten = estimate_nb3(10);
+        assert_eq!((ten.minutes_low, ten.minutes_high), (6, 22));
+        let none = estimate_nb3(0);
         assert_eq!((none.minutes_low, none.minutes_high), (0, 0));
     }
 
@@ -747,7 +722,7 @@ mod tests {
         assert!(!settings.offers_key_deletion());
     }
 
-    /// 同意或費用確認畫面開著時拖入的檔案不加入：確認過的頁數不能在背後變多。
+    /// 同意或確認畫面開著時拖入的檔案不加入：確認過的頁數不能在背後變多。
     #[test]
     fn dropped_files_wait_while_a_dialog_is_open() {
         assert!(accepts_dropped_files(false, false));
@@ -857,7 +832,7 @@ mod tests {
 
     #[cfg(feature = "cloud")]
     #[test]
-    fn report_lines_cover_pages_fallbacks_cost_and_the_disclosure() {
+    fn report_lines_cover_pages_fallbacks_and_the_disclosure() {
         use n2p_cloud::LayersMode;
         let summary = n2p_pipeline::Nb3Summary {
             nb3_pages: vec![1, 2, 7],
@@ -869,10 +844,6 @@ mod tests {
         let standard = nb3_report_lines(&summary, LayersMode::Standard);
         assert_eq!(standard[0], "NB3 頁：1、2、7");
         assert!(standard.contains(&"退回本機 p3：NoBackground：第一個圖層不是滿版圖片".to_owned()));
-        assert!(
-            standard.iter().any(|l| l.contains("US$1.2346")),
-            "{standard:?}"
-        );
         assert_eq!(standard.last().map(String::as_str), Some(disclosure));
         assert!(!standard.iter().any(|l| l.contains("預掃")));
 
@@ -883,9 +854,7 @@ mod tests {
         };
         let fine = nb3_report_lines(&fine_summary, LayersMode::Fine);
         assert!(!fine.iter().any(|l| l == disclosure));
-        assert!(fine.contains(
-            &"精細模式預掃 token：輸入 1200、輸出 300（另計，未含在上方費用）".to_owned()
-        ));
+        assert!(!fine.iter().any(|l| l.contains("預掃")));
 
         let empty = nb3_report_lines(&n2p_pipeline::Nb3Summary::default(), LayersMode::Fine);
         assert_eq!(empty[0], "沒有頁面使用 NB3");

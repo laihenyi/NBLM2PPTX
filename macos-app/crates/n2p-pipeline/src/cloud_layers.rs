@@ -48,33 +48,8 @@ pub(crate) struct Fetched {
     pub scenes: Vec<SceneSlot>,
     /// 實際收到回應的 NB3 呼叫用量（含失敗頁）。
     pub usage: Usage,
-    /// 精細模式預掃（文字模型）的用量；價目不同，不併入 NB3 費用。
+    /// 精細模式預掃（文字模型）的用量，與 NB3 用量分開記。
     pub prescan_usage: Usage,
-}
-
-/// 中止時告訴使用者已花多少（其他頁的回應已經計費）。沒有任何用量時回傳 `None`。
-/// 取消的錯誤：取消前已有計費的回應時附上花費。
-pub(crate) fn cancelled_error(spent: Option<String>) -> Error {
-    match spent {
-        Some(note) => Error::CancelledAfterSpend(note),
-        None => Error::Cancelled,
-    }
-}
-
-pub(crate) fn spend_note(usage: &Usage, prescan: &Usage) -> Option<String> {
-    let zero = Usage::default();
-    if *usage == zero && *prescan == zero {
-        return None;
-    }
-    let mut note = format!("已收到回應的 NB3 費用約 US${:.4}", usage.cost_usd());
-    if *prescan != zero {
-        note.push_str(&format!(
-            "；預掃 token 輸入 {}、輸出 {}（未計價）",
-            prescan.prompt_tokens,
-            prescan.image_tokens + prescan.other_tokens
-        ));
-    }
-    Some(note)
 }
 
 /// 把頁面縮到寬 [`UPLOAD_WIDTH`]（CatmullRom、維持比例）並編成 PNG。
@@ -338,16 +313,11 @@ pub(crate) fn fetch_scenes(
         }
     });
 
-    let spent = spend_note(&usage, &prescan_usage);
     if let Some(message) = fatal.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        let message = match spent {
-            Some(note) => format!("{message}（{note}）"),
-            None => message,
-        };
         return Err(Error::Config(format!("NB3 雲端拆圖層：{message}")));
     }
     if cancelled {
-        return Err(cancelled_error(spent));
+        return Err(Error::Cancelled);
     }
     Ok(Fetched {
         scenes,
@@ -592,9 +562,9 @@ pub(crate) mod tests {
         assert!(t.calls() <= 3, "Fatal 後不再取新頁：{}", t.calls());
     }
 
-    /// Fatal 中止時，已收到回應的用量仍要讓使用者知道（其他頁已經計費）。
+    /// 一頁 Fatal 就中止整批，錯誤訊息帶出原因。
     #[test]
-    fn fatal_error_reports_spend_so_far() {
+    fn fatal_error_stops_the_run() {
         let svg = background_only_svg();
         let first = AtomicUsize::new(0);
         let t = FakeTransport::new(move |_, _| {
@@ -611,8 +581,7 @@ pub(crate) mod tests {
         let Err(Error::Config(msg)) = result else {
             panic!("應為 Config 錯誤")
         };
-        // nb3_response 的用量：100×1.5e-6 + 1000×30e-6 + 50×7.5e-6 = US$0.0305
-        assert!(msg.contains("US$0.0305"), "{msg}");
+        assert!(msg.starts_with("NB3 雲端拆圖層："), "{msg}");
     }
 
     #[test]
@@ -807,9 +776,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// 已收到（已計費）的回應之後才取消：取消結果要帶著花費。
+    /// 已收到回應之後才取消：回報取消。
     #[test]
-    fn cancel_after_a_billed_page_reports_the_spend() {
+    fn cancel_after_a_received_page_is_reported_as_cancelled() {
         let svg = background_only_svg();
         let t = FakeTransport::new(move |_, _| Ok(nb3_response(Some(&svg))));
         let layers = cloud_layers("cancel-spend", LayersMode::Standard);
@@ -826,10 +795,6 @@ pub(crate) mod tests {
             panic!("應取消")
         };
         assert!(error.is_cancelled(), "{error}");
-        assert!(
-            error.spend_note().is_some_and(|n| n.contains("US$")),
-            "{error}"
-        );
     }
 
     #[test]
@@ -968,7 +933,7 @@ pub(crate) mod tests {
         assert!(t.calls() <= 1, "取消後仍送出 NB3：{} 次", t.calls());
     }
 
-    /// 預掃（文字模型）的用量另外記，不併入 NB3 費用。
+    /// 預掃（文字模型）的用量另外記，不併入 NB3 用量。
     #[test]
     fn prescan_usage_is_kept_apart_from_nb3_cost() {
         let svg = background_only_svg();

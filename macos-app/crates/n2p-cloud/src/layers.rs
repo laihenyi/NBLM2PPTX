@@ -358,7 +358,7 @@ fn send_cached<T>(
                 attempts: 0,
             }),
             None => Err(LayersError::Failed(
-                format!("快取中的回應無法使用（{missing}）；已計費的呼叫不重送"),
+                format!("快取中的回應無法使用（{missing}）；已收到回應的呼叫不重送"),
                 Usage::default(),
             )),
         };

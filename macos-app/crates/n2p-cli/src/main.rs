@@ -54,9 +54,9 @@ enum ModelsAction {
 /// NB3 雲端拆圖層的細度。
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CloudLayersArg {
-    /// 通用指令（約 US$0.5／頁）
+    /// 通用指令
     Standard,
-    /// 先以文字模型列出元素清單再逐一點名（約 US$0.6–1.0／頁）
+    /// 先以文字模型列出元素清單再逐一點名
     Fine,
 }
 
@@ -483,14 +483,12 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
                 "  token       輸入 {}、影像 {}、其他 {}",
                 nb3.prompt_tokens, nb3.image_tokens, nb3.other_tokens
             );
-            println!("  費用        US${:.4}", nb3.cost_usd);
             if nb3.prescan_input_tokens + nb3.prescan_output_tokens > 0 {
                 println!(
-                    "  預掃 token  輸入 {}、輸出 {}（{text_model}，未計入上方費用）",
+                    "  預掃 token  輸入 {}、輸出 {}（{text_model}）",
                     nb3.prescan_input_tokens, nb3.prescan_output_tokens
                 );
             }
-            println!("  費用只計入已收到回應的呼叫；逾時或中斷的呼叫可能另有計費。");
         }
     }
     Ok(())
