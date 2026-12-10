@@ -7,7 +7,7 @@
 
 Convertissez les PDF exportés de NotebookLM en présentations PPTX avec **arrière-plans reconstruits, formes/tableaux natifs éditables et texte enrichi séparé**.
 
-> 🆕 **Bientôt dans la v0.3.0 : mode calques Nano Banana 3** — Nano Banana 3 de Google découpe chaque page en calques, et chaque objet de la diapositive devient un élément PowerPoint modifiable séparément : déplacez, supprimez ou remplacez n’importe quel personnage, icône, carte ou zone de texte. Optionnel, avec votre propre clé API Gemini. [Voir ce qu’il fait ↓](#nb3)
+> 🆕 **Nouveau dans la v0.3.0 : mode calques Nano Banana 3** — Nano Banana 3 de Google découpe chaque page en calques, et chaque objet de la diapositive devient un élément PowerPoint modifiable séparément : déplacez, supprimez ou remplacez n’importe quel personnage, icône, carte ou zone de texte. Optionnel, avec votre propre clé API Gemini. Téléchargez-le depuis [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) ; la mise à jour sur le Mac App Store est en cours d’examen. [Voir ce qu’il fait ↓](#nb3)
 
 > ✨ **Mise à jour (2026-12-07)** : **NBLM2PPTX v0.2.0** — texte enrichi (couleurs, surlignage, gras, CJK vertical), cartes et tableaux PowerPoint natifs, extraction d’objets au pixel près + vectorisation SVG, et nouvelle **version native Windows x64**.
 
@@ -17,19 +17,19 @@ Convertissez les PDF exportés de NotebookLM en présentations PPTX avec **arri�
 
 **NBLM2PPTX** s’exécute localement sur votre ordinateur : aucune clé API requise par défaut, aucun fichier envoyé. Code source : [`macos-app/`](macos-app/).
 
-- **Téléchargement (v0.2.0)** :
-  - **macOS** : [Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) ou [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-notarized.zip`, signée et notarisée par Apple)
-  - **Windows (x64)** : [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-windows-x64.zip`, avec GUI `NBLM2PPTX.exe` et CLI `n2p.exe`)
+- **Téléchargement (v0.3.0)** :
+  - **macOS** : [Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) (v0.3.0 en cours d’examen) ou [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) (`NBLM2PPTX-notarized.zip`, signée et notarisée par Apple)
+  - **Windows (x64)** : [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) (`NBLM2PPTX-windows-x64.zip`, avec GUI `NBLM2PPTX.exe` et CLI `n2p.exe`)
 - **OCR local** : Apple Vision sur macOS et `Windows.Media.Ocr` sur Windows
 - **Texte enrichi, cartes et tableaux natifs** : conserve couleurs, surlignages, gras, puces et texte vertical, et recrée cartes encadrées et tableaux en formes/tableaux natifs PowerPoint
 - **Extraction d’objets haute précision** : MobileSAM + recalage de contour à 1px, avec intégration double SVG + PNG pour les icônes vectorielles
-- **🆕 Mode calques Nano Banana 3 (optionnel, BYOK, bientôt dans la v0.3.0)** : chaque objet de la diapositive devient un élément modifiable séparément — voir [Mode calques Nano Banana 3](#nb3) ci-dessous. Tout le reste reste 100 % hors ligne ; l’ancien affinage sémantique et la reconstruction générative de l’arrière-plan sont désormais réservés à la ligne de commande
+- **🆕 Mode calques Nano Banana 3 (optionnel, BYOK, nouveau dans la v0.3.0)** : chaque objet de la diapositive devient un élément modifiable séparément — voir [Mode calques Nano Banana 3](#nb3) ci-dessous. Tout le reste reste 100 % hors ligne ; l’ancien affinage sémantique et la reconstruction générative de l’arrière-plan sont désormais réservés à la ligne de commande
 - **Configuration requise** : macOS 12+ (Apple Silicon) ou Windows 10 (1803+) / Windows 11 (64 bits) ; modèles locaux (~253 Mo) téléchargés au premier lancement
 
 Compilation et CLI : [`macos-app/README.md`](macos-app/README.md). Licences tierces : [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md).
 
 <a id="nb3"></a>
-### 🆕 Mode calques Nano Banana 3 (bientôt dans la v0.3.0)
+### 🆕 Mode calques Nano Banana 3 (nouveau dans la v0.3.0)
 
 Le traitement local sépare proprement le texte, mais dans les illustrations, les cases de bande dessinée ou les graphiques en anneau, les objets restent souvent collés à l’arrière-plan. Le **mode calques Nano Banana 3**, optionnel, envoie chaque page au modèle Nano Banana 3 de Google (`gemini-nano-banana-3`, tâche `SVG_LAYERING`), qui la découpe en arrière-plan, calques d’objets, texte et formes vectorielles. NBLM2PPTX reconstruit ensuite ces calques en **éléments PowerPoint natifs : chaque objet de la diapositive peut être déplacé, supprimé ou remplacé séparément**.
 
@@ -63,7 +63,7 @@ Dans la troisième colonne, seules les positions des éléments ont changé : la
 - Vitesse : les pages sont envoyées par 3, et chaque groupe de 3 prend environ 1,5–5,5 minutes.
 - Le mode Standard découpe grossièrement les cases de bande dessinée : un personnage dans une case peut rester dans l’image de la case.
 - **Toutes les pages ne passent pas encore par NB3** : sur un test de trois diapositives d’exemple publiques, seule celle de la cuisine y est parvenue. Sur la diapositive de bande dessinée (Alpha-6), Nano Banana 3 a bien séparé les personnages mais a dessiné l’arrière-plan en aplat de couleur ; sur une diapositive de diagramme en réseau, il a redessiné toute la page en vecteurs. Dans les deux cas, la page repasse automatiquement par le traitement local.
-- Testé sur macOS (Apple Silicon). En attendant l’arrivée de la v0.3.0 sur l’App Store, vous pouvez l’essayer en compilant depuis les sources (voir [`macos-app/README.md`](macos-app/README.md)).
+- Testé sur macOS (Apple Silicon). La version Windows l’inclut aussi (la clé est stockée dans `%APPDATA%\NBLM2PPTX\cloud.json`), mais elle n’a pas encore été testée sur une machine Windows.
 
 ### Avant / après (version standard)
 
@@ -73,6 +73,14 @@ Dans la troisième colonne, seules les positions des éléments ont changé : la
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
 > Le texte devient modifiable et le filigrane NotebookLM est supprimé (aperçu v0.1.1 ; la v0.2.0 ajoute surlignages, gras, CJK vertical et cartes/tableaux natifs).
+
+### v0.3.0 (2026-12-10)
+
+- **Mode calques Nano Banana 3 optionnel** : découpe chaque page en arrière-plan, objets, formes et texte, pour que chaque objet de la diapositive puisse être déplacé séparément — voir [Mode calques Nano Banana 3](#nb3)
+- **Limite connue** : le mode standard découpe grossièrement les cases de bande dessinée ; les pages qui échouent aux contrôles de qualité repassent automatiquement par le traitement local
+- **L’app macOS conserve la clé API Gemini dans le trousseau** : une clé enregistrée par une version précédente y est déplacée automatiquement
+- **Interface simplifiée** : l’ancien affinage sémantique et la reconstruction générative de l’arrière-plan sont désormais réservés à la ligne de commande
+- **Windows** : inclut le même mode calques, pas encore testé sur une machine Windows
 
 ### v0.2.0 (2026-12-07)
 

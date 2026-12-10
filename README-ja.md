@@ -7,7 +7,7 @@
 
 NotebookLM からエクスポートした PDF を、**背景画像・ネイティブ図形／表・編集可能なテキスト層に分離された** PPTX に変換します。
 
-> 🆕 **v0.3.0 で登場予定：Nano Banana 3 レイヤーモード** — Google の Nano Banana 3 が各ページをレイヤーに分解し、スライド上のオブジェクトひとつひとつが個別に編集できる PowerPoint 要素になります。人物・アイコン・カード・テキストを個別に移動・削除・差し替えできます。任意機能で、ご自身の Gemini API キーを使います。[機能の詳細 ↓](#nb3)
+> 🆕 **v0.3.0 の新機能：Nano Banana 3 レイヤーモード** — Google の Nano Banana 3 が各ページをレイヤーに分解し、スライド上のオブジェクトひとつひとつが個別に編集できる PowerPoint 要素になります。人物・アイコン・カード・テキストを個別に移動・削除・差し替えできます。任意機能で、ご自身の Gemini API キーを使います。単体版は [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) から入手でき、Mac App Store 版は審査中です。[機能の詳細 ↓](#nb3)
 
 > ✨ **更新 (2026-12-07)**: **NBLM2PPTX v0.2.0** リリース — リッチテキスト（色・蛍光マーカー・太字・縦書き）、ネイティブ図形／表、1px 精度のオブジェクト切り出し＋SVG ベクター化、そして **Windows x64 ネイティブ版** を追加しました。
 
@@ -17,19 +17,19 @@ NotebookLM からエクスポートした PDF を、**背景画像・ネイテ�
 
 **NBLM2PPTX** はローカル環境で完結するネイティブアプリです。標準では API キー不要、ファイルはアップロードされません。ソースコード：[`macos-app/`](macos-app/)。
 
-- **ダウンロード（v0.2.0）**：
-  - **macOS**：[Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) または [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-notarized.zip`、公証済み）
-  - **Windows (x64)**：[GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-windows-x64.zip`、`NBLM2PPTX.exe` GUI ＋ `n2p.exe` CLI）
+- **ダウンロード（v0.3.0）**：
+  - **macOS**：[Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643)（v0.3.0 は審査中）または [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest)（`NBLM2PPTX-notarized.zip`、公証済み）
+  - **Windows (x64)**：[GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest)（`NBLM2PPTX-windows-x64.zip`、`NBLM2PPTX.exe` GUI ＋ `n2p.exe` CLI）
 - **オフライン OCR**：macOS は Apple Vision、Windows は内蔵 `Windows.Media.Ocr` を使用（縦書き補完対応）
 - **リッチテキスト＆ネイティブ図形／表**：文字色・蛍光マーカー・太字・箇条書き・縦書き（`eaVert`）を保持し、枠線カードや表を PowerPoint ネイティブの図形・表として出力
 - **高精度オブジェクト切り出し**：MobileSAM ボックスプロンプト＋1px 境界スナップで切り出し、フラットアイコンは SVG＋PNG で二重埋め込み
-- **🆕 Nano Banana 3 レイヤーモード（任意・BYOK、v0.3.0 で登場予定）**：スライド上のすべてのオブジェクトが個別に編集できる要素になります。詳しくは下の [Nano Banana 3 レイヤーモード](#nb3) を参照。それ以外の機能は 100% オフラインのままです。従来の意味補正と生成的背景補完はコマンドライン専用になりました
+- **🆕 Nano Banana 3 レイヤーモード（任意・BYOK、v0.3.0 の新機能）**：スライド上のすべてのオブジェクトが個別に編集できる要素になります。詳しくは下の [Nano Banana 3 レイヤーモード](#nb3) を参照。それ以外の機能は 100% オフラインのままです。従来の意味補正と生成的背景補完はコマンドライン専用になりました
 - **動作要件**：Apple Silicon macOS 12 以降、または Windows 10 (1803+) / Windows 11 (64-bit)。初回起動時にモデル（約 253 MB）をダウンロード
 
 ビルド方法・CLI の使い方：[`macos-app/README.md`](macos-app/README.md)／サードパーティライセンス：[`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md)。
 
 <a id="nb3"></a>
-### 🆕 Nano Banana 3 レイヤーモード（v0.3.0 で登場予定）
+### 🆕 Nano Banana 3 レイヤーモード（v0.3.0 の新機能）
 
 ローカル処理は文字をきれいに分離できますが、イラスト、コマ割り漫画、円環図などでは、オブジェクトが背景に貼り付いたまま残りがちです。任意の **Nano Banana 3 レイヤーモード**は、各ページを Google の Nano Banana 3 モデル（`gemini-nano-banana-3`、`SVG_LAYERING` タスク）に送り、背景・オブジェクトレイヤー・テキスト・ベクター図形に分解します。NBLM2PPTX はそれを **PowerPoint のネイティブ要素として組み立て直すので、スライド上のオブジェクトをひとつずつ移動・削除・差し替えできます**。
 
@@ -63,7 +63,7 @@ NotebookLM からエクスポートした PDF を、**背景画像・ネイテ�
 - 速度：3 ページずつ同時に送信し、3 ページあたり約 1.5–5.5 分かかります。
 - 標準モードはコマ割り漫画の分解が粗く、コマ内の人物がコマの画像に残ることがあります。
 - **まだすべてのページが NB3 を通るわけではありません**：公開サンプル 3 枚で試したところ、NB3 で完了したのは上のキッチンのページだけでした。漫画のページ（Alpha-6）では Nano Banana 3 が人物を分離したものの背景を単色で描き、ネットワーク図のページではページ全体をベクターで描き直しました。どちらの場合も現在は自動的にローカル処理に切り替わります。
-- macOS（Apple Silicon）で動作を確認済みです。v0.3.0 が App Store に並ぶまでは、ソースからビルドして試せます（[`macos-app/README.md`](macos-app/README.md) を参照）。
+- macOS（Apple Silicon）で動作を確認済みです。Windows 版にも含まれています（キーは `%APPDATA%\NBLM2PPTX\cloud.json` に保存）が、Windows 実機ではまだ検証していません。
 
 ### 変換前後の比較（標準版）
 
@@ -73,6 +73,14 @@ NotebookLM からエクスポートした PDF を、**背景画像・ネイテ�
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
 > テキストは編集可能になり、NotebookLM の透かしは自動除去されます（画像は v0.1.1 プレビュー。v0.2.0 で蛍光マーカー・太字・縦書き・ネイティブ図形／表に対応しました）。
+
+### v0.3.0（2026-12-10）
+
+- **Nano Banana 3 レイヤーモード（任意）**：各ページを背景・オブジェクト・図形・テキストに分解し、スライド上のオブジェクトを個別に動かせます。詳しくは [Nano Banana 3 レイヤーモード](#nb3) を参照
+- **既知の制限**：標準モードではコマ割り漫画の分解が粗くなります。品質チェックに通らなかったページは自動でローカル処理に切り替わります
+- **macOS 版は API キーをキーチェーンに保存**：以前のバージョンが設定ファイルに保存したキーは自動で移行されます
+- **GUI の整理**：従来の意味補正と生成的背景補完はコマンドライン専用になりました
+- **Windows 版**：同じレイヤーモードを含みますが、Windows 実機ではまだ検証していません
 
 ### v0.2.0（2026-12-07）
 
