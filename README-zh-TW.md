@@ -58,7 +58,7 @@
 - **不會比本機流程差**：每頁都要通過品質檢查（有完整的滿版背景、至少找回 80% 的文字、文字沒有被烤進物件圖片）。檢查不過、逾時或 SVG 超出支援範圍的頁面，自動改走本機流程，其他頁不受影響；結果報告會列出哪些頁退回本機、原因是什麼。
 - **兩種細度**：**標準**（每頁約 US$0.35–0.62）與**精細**（每頁約 US$0.60–1.00，拆得更細）。
 - **費用由你掌握**：轉換前顯示將送出的頁數、預估費用與時間，等你確認才開始；處理中可看到每頁狀態；按「取消」會立即中止進行中的請求，並顯示已發生的費用；結果報告顯示實際費用（只計入已收到回應的呼叫）。回應會快取在本機，同一份 PDF 重新轉換時，已完成的頁面不會再計費。
-- **隱私優先**：預設關閉。啟用時會說明送出哪些資料並取得你的同意。頁面影像直接從你的電腦送到 Google Gemini API，使用你自己的金鑰，開發者沒有伺服器。金鑰存在 macOS 鑰匙圈，按「刪除金鑰」即可移除。超過 7 天的快取會在下次開啟 App 時自動刪除，也可隨時按「清除雲端快取」立即刪除。詳見 [PRIVACY.md](PRIVACY.md)。
+- **隱私優先**：預設關閉。啟用時會說明送出哪些資料並取得你的同意。頁面影像直接從你的電腦送到 Google Gemini API，使用你自己的金鑰，開發者沒有伺服器。金鑰存在 macOS 鑰匙圈，按「刪除金鑰」即可移除。超過 7 天的快取會在下次開啟 App 時自動刪除，也可隨時按「清除雲端快取」立即刪除。隱私權政策（[PRIVACY.md](PRIVACY.md)）將隨 v0.3.0 更新，草稿見[功能分支上的版本](https://github.com/laihenyi/NBLM2PPTX/blob/feat/nano-banana-3-layers/PRIVACY.md)。
 - **App 與指令列都能用**：在 App 選「物件版」，到「進階設定」勾選「用 Nano Banana 3 拆解圖層」；指令列用 `n2p convert deck.pdf --extract-objects --cloud-layers standard`（或 `fine`）。Mac App Store 版也包含這項功能。
 
 使用前請注意：
@@ -67,7 +67,7 @@
 - 速度：每次同時送 3 頁，每組 3 頁約需 1.5–5.5 分鐘。
 - 標準模式對分格漫畫拆得較粗：格內人物可能留在整格圖片裡。
 - **還不是每一頁都能走 NB3**：用三張公開範例投影片實測，只有上面的廚房頁走 NB3 完成。漫畫頁（Alpha-6）NB3 有拆出人物，但背景畫成純色方塊；網狀圖頁則被整頁重建成向量。這兩種情況目前都會自動退回本機流程，但已送出的呼叫仍會計費（這兩頁分別約 US$0.54 與 US$0.12）。
-- 已在 macOS（Apple Silicon）實測。v0.3.0 發布前，可從原始碼建置試用（見 [`macos-app/README.md`](macos-app/README.md)）。
+- 已在 macOS（Apple Silicon）實測。v0.3.0 發布前，可從 [`feat/nano-banana-3-layers`](https://github.com/laihenyi/NBLM2PPTX/tree/feat/nano-banana-3-layers) 分支的原始碼建置試用（見該分支的 [`macos-app/README.md`](https://github.com/laihenyi/NBLM2PPTX/blob/feat/nano-banana-3-layers/macos-app/README.md)）。
 
 ### 前後比較（標準版）
 
