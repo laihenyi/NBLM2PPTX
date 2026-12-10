@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs><path id="arc" d="M 10 50 L 90 50" fill="none"/></defs>
+  <g id="l" transform="translate(5, 0)">
+    <text font-size="10" fill="#112233" letter-spacing="1"><textPath href="#arc" startOffset="50%" text-anchor="middle">弧形 文字</textPath></text>
+  </g>
+</svg>

@@ -150,16 +150,16 @@ pub struct Settings {
     /// 頁碼範圍，例如 `1-3,5`；空白表示全部。
     pub pages: String,
     pub widescreen: bool,
-    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-    pub cloud_refine: bool,
-    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-    pub cloud_inpaint: bool,
-    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+    /// 用 Nano Banana 3 拆解圖層（只套用在物件版）。
+    #[cfg(feature = "cloud")]
+    pub nb3_enabled: bool,
+    #[cfg(feature = "cloud")]
+    pub nb3_mode: n2p_cloud::LayersMode,
+    #[cfg(feature = "cloud")]
     pub gemini_api_key: String,
-    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-    pub remember_api_key: bool,
-    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-    pub gemini_model: String,
+    /// 使用者在同意畫面按下「同意並啟用」後取得；取消勾選時清掉。
+    #[cfg(feature = "cloud")]
+    pub consent: Option<n2p_cloud::Consent>,
 }
 
 impl Default for Settings {
@@ -168,31 +168,49 @@ impl Default for Settings {
             high_res_background: true,
             pages: String::new(),
             widescreen: false,
-            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-            cloud_refine: false,
-            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-            cloud_inpaint: false,
-            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
+            #[cfg(feature = "cloud")]
+            nb3_enabled: false,
+            #[cfg(feature = "cloud")]
+            nb3_mode: n2p_cloud::LayersMode::Standard,
+            #[cfg(feature = "cloud")]
             gemini_api_key: String::new(),
-            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-            remember_api_key: false,
-            #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-            gemini_model: n2p_cloud::DEFAULT_TEXT_MODEL.to_owned(),
+            #[cfg(feature = "cloud")]
+            consent: None,
         }
     }
 }
 
+/// NB3 金鑰：去頭尾空白後不是空的，且不含空白與控制字元。
+#[cfg(feature = "cloud")]
+pub fn key_looks_valid(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty() && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 拖入的 PDF 何時加入清單：轉換中或有對話框（同意、確認）開著時不加入。
+pub fn accepts_dropped_files(running: bool, dialog_open: bool) -> bool {
+    !running && !dialog_open
+}
+
 impl Settings {
-    /// 是否已啟用雲端極致模式但尚未填寫 API Key。
-    pub fn cloud_missing_key(&self) -> bool {
-        #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-        {
-            (self.cloud_refine || self.cloud_inpaint) && self.gemini_api_key.trim().is_empty()
+    /// 有儲存的金鑰時一律提供「刪除金鑰」，不論是否勾選雲端模式。
+    #[cfg(feature = "cloud")]
+    pub fn offers_key_deletion(&self) -> bool {
+        !self.gemini_api_key.trim().is_empty()
+    }
+
+    /// 開啟 NB3 但還不能轉換的原因；可以轉換時回傳 `None`。沒有 cloud 的建置一律 `None`。
+    pub fn cloud_blocker(&self) -> Option<&'static str> {
+        #[cfg(feature = "cloud")]
+        if self.nb3_enabled {
+            if self.consent.is_none() {
+                return Some("請先閱讀並同意雲端模式的資料傳送說明。");
+            }
+            if !key_looks_valid(&self.gemini_api_key) {
+                return Some("請輸入 Gemini API Key。");
+            }
         }
-        #[cfg(not(all(feature = "cloud", not(feature = "appstore"))))]
-        {
-            false
-        }
+        None
     }
 }
 
@@ -225,19 +243,21 @@ pub fn convert_options(
         BackgroundResolution::PageSize
     };
 
-    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
-    if settings.cloud_refine || settings.cloud_inpaint {
-        let key = settings.gemini_api_key.trim();
-        if key.is_empty() {
-            return Err("已啟用雲端極致模式，請先輸入 Gemini API Key。".into());
+    // NB3 只套用在物件版：標準版沒有物件可拆
+    #[cfg(feature = "cloud")]
+    if variant == Variant::Objects && settings.nb3_enabled {
+        if let Some(reason) = settings.cloud_blocker() {
+            return Err(reason.into());
         }
-        let mut cfg = n2p_cloud::CloudConfig::new(key);
-        let model = settings.gemini_model.trim();
-        if !model.is_empty() {
-            cfg.text_model = model.to_owned();
-        }
-        cfg.use_generative_inpaint = settings.cloud_inpaint;
-        options.cloud = Some(cfg);
+        let (Some(consent), Some(cache_dir)) = (&settings.consent, n2p_cloud::default_cache_dir())
+        else {
+            return Err("找不到雲端快取資料夾。".into());
+        };
+        options.cloud_layers = Some(n2p_pipeline::CloudLayers {
+            config: n2p_cloud::LayersConfig::new(settings.nb3_mode, cache_dir, consent.clone()),
+            api_key: settings.gemini_api_key.trim().to_owned(),
+            text_model: n2p_cloud::DEFAULT_TEXT_MODEL.into(),
+        });
     }
 
     Ok(options)
@@ -261,22 +281,200 @@ pub fn add_pdfs(list: &mut Vec<PathBuf>, incoming: impl IntoIterator<Item = Path
     added
 }
 
-/// 單一工作內的進度（0.0–1.0）與階段說明。產生投影片最慢，所以佔最大比例。
-pub fn progress_fraction(progress: n2p_pipeline::Progress) -> (f32, String) {
-    use n2p_pipeline::Progress;
-    let ratio = |page: usize, total: usize| page as f32 / total.max(1) as f32;
-    match progress {
-        Progress::Render { page, total } => (
-            0.05 * ratio(page, total),
-            format!("讀取頁面 {}/{total}", page + 1),
-        ),
-        Progress::Layout => (0.05, "辨識文字".into()),
-        Progress::Build { page, total } => (
-            0.15 + 0.8 * ratio(page, total),
-            format!("產生投影片 {}/{total}", page + 1),
-        ),
-        Progress::Save => (0.95, "寫出檔案".into()),
+/// NB3 處理時間的預估。
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nb3Estimate {
+    pub minutes_low: u32,
+    pub minutes_high: u32,
+}
+
+/// 預估 `pages` 頁的 NB3 處理時間：每 3 頁一批同時處理，一批約 90–330 秒。
+#[cfg(feature = "cloud")]
+pub fn estimate_nb3(pages: usize) -> Nb3Estimate {
+    let batches = pages.div_ceil(3) as u32;
+    Nb3Estimate {
+        minutes_low: (batches * 90).div_ceil(60),
+        minutes_high: (batches * 330).div_ceil(60),
     }
+}
+
+/// 這次會送到 NB3 的頁數：只算要轉換的物件版；有頁碼範圍時只算落在該 PDF 頁數內的頁。
+#[cfg(feature = "cloud")]
+pub fn nb3_page_total(
+    jobs: &[(Job, Plan)],
+    range: Option<&[usize]>,
+    page_count: &mut dyn FnMut(&Path) -> Result<usize, String>,
+) -> Result<usize, String> {
+    // 重複的頁碼只轉一次（同 pipeline）
+    let range = range.map(|pages| {
+        let mut pages = pages.to_vec();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    });
+    let mut sum = 0;
+    for (job, plan) in jobs {
+        if job.variant != Variant::Objects || *plan != Plan::Convert {
+            continue;
+        }
+        let total = page_count(&job.pdf)?;
+        sum += match &range {
+            Some(pages) => pages.iter().filter(|&&p| (1..=total).contains(&p)).count(),
+            None => total,
+        };
+    }
+    Ok(sum)
+}
+
+/// 一份工作裡每頁的 NB3 狀態（索引是處理順序，0 起算）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LayersBoard {
+    pages: Vec<Option<n2p_pipeline::LayersState>>,
+}
+
+impl LayersBoard {
+    fn set(&mut self, page: usize, total: usize, state: n2p_pipeline::LayersState) {
+        if self.pages.len() < total {
+            self.pages.resize(total, None);
+        }
+        if let Some(slot) = self.pages.get_mut(page) {
+            *slot = Some(state);
+        }
+    }
+
+    fn count(&self, matches: impl Fn(n2p_pipeline::LayersState) -> bool) -> usize {
+        self.pages.iter().flatten().filter(|s| matches(**s)).count()
+    }
+
+    /// 已有結果的頁數（完成或退回本機）。
+    pub fn finished(&self) -> usize {
+        use n2p_pipeline::LayersState::*;
+        self.count(|s| matches!(s, Done | Cached | Fallback))
+    }
+
+    pub fn summary(&self) -> String {
+        use n2p_pipeline::LayersState::*;
+        format!(
+            "完成 {}、處理中 {}、退回本機 {}，共 {} 頁",
+            self.count(|s| matches!(s, Done | Cached)),
+            self.count(|s| matches!(s, Uploading | Waiting)),
+            self.count(|s| s == Fallback),
+            self.pages.len()
+        )
+    }
+
+    /// 每頁一行，滑鼠移到進度列上時顯示。
+    pub fn page_lines(&self) -> Vec<String> {
+        use n2p_pipeline::LayersState::*;
+        self.pages
+            .iter()
+            .enumerate()
+            .map(|(i, state)| {
+                let text = match state {
+                    None => "等待",
+                    Some(Uploading) => "上傳中",
+                    Some(Waiting) => "Google 處理中",
+                    Some(Done | Cached) => "完成",
+                    Some(Fallback) => "已退回本機流程",
+                };
+                format!("第 {} 頁：{text}", i + 1)
+            })
+            .collect()
+    }
+}
+
+/// 一份工作的進度：比例、階段文字與（有 NB3 時）逐頁狀態。
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobProgress {
+    nb3: bool,
+    fraction: f32,
+    stage: String,
+    board: Option<LayersBoard>,
+}
+
+impl JobProgress {
+    pub fn new(nb3: bool) -> Self {
+        Self {
+            nb3,
+            fraction: 0.0,
+            stage: "準備中".into(),
+            board: None,
+        }
+    }
+
+    /// 有 NB3 時，雲端階段佔進度的 60%；沒有時沿用原本的比例。
+    pub fn apply(&mut self, progress: n2p_pipeline::Progress) {
+        use n2p_pipeline::Progress;
+        let ratio = |page: usize, total: usize| page as f32 / total.max(1) as f32;
+        let nb3 = self.nb3;
+        let (fraction, stage) = match progress {
+            Progress::Heartbeat => return,
+            Progress::Render { page, total } => (
+                if nb3 { 0.03 } else { 0.05 } * ratio(page, total),
+                format!("讀取頁面 {}/{total}", page + 1),
+            ),
+            Progress::Layers { page, total, state } => {
+                let board = self.board.get_or_insert_with(LayersBoard::default);
+                board.set(page, total, state);
+                let fraction = if nb3 {
+                    0.03 + 0.6 * ratio(board.finished(), total)
+                } else {
+                    0.05 * ratio(page, total)
+                };
+                (fraction, format!("雲端拆圖層：{}", board.summary()))
+            }
+            Progress::Layout => (if nb3 { 0.63 } else { 0.05 }, "辨識文字".into()),
+            Progress::Build { page, total } if nb3 => (
+                0.65 + 0.3 * ratio(page, total),
+                format!("組裝投影片 {}/{total}", page + 1),
+            ),
+            Progress::Build { page, total } => (
+                0.15 + 0.8 * ratio(page, total),
+                format!("產生投影片 {}/{total}", page + 1),
+            ),
+            Progress::Save => (0.95, "寫出檔案".into()),
+        };
+        self.fraction = fraction;
+        self.stage = stage;
+    }
+
+    pub fn fraction(&self) -> f32 {
+        self.fraction
+    }
+
+    pub fn stage(&self) -> &str {
+        &self.stage
+    }
+
+    pub fn board(&self) -> Option<&LayersBoard> {
+        self.board.as_ref()
+    }
+}
+
+/// 標準模式的已知限制（設計文件 §8 揭露）。
+#[cfg(feature = "cloud")]
+const STANDARD_MODE_DISCLOSURE: &str = "標準模式對分格漫畫拆得較粗：格內人物可能留在整格圖裡。";
+
+/// 完成後的 NB3 報告：用了哪些頁、退回原因與已知限制。
+#[cfg(feature = "cloud")]
+pub fn nb3_report_lines(
+    summary: &n2p_pipeline::Nb3Summary,
+    mode: n2p_cloud::LayersMode,
+) -> Vec<String> {
+    let pages: Vec<String> = summary.nb3_pages.iter().map(usize::to_string).collect();
+    let mut lines = vec![if pages.is_empty() {
+        "沒有頁面使用 NB3".to_owned()
+    } else {
+        format!("NB3 頁：{}", pages.join("、"))
+    }];
+    for (page, reason) in &summary.fallbacks {
+        lines.push(format!("退回本機 p{page}：{reason}"));
+    }
+    if mode == n2p_cloud::LayersMode::Standard {
+        lines.push(STANDARD_MODE_DISCLOSURE.to_owned());
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -409,44 +607,256 @@ mod tests {
         );
     }
 
+    /// 已同意、金鑰合格、開啟 NB3 的設定。
+    #[cfg(feature = "cloud")]
+    fn nb3_settings(name: &str) -> Settings {
+        let consent = n2p_cloud::ConsentRecord::at(temp_dir(name).join("cloud-consent.json"))
+            .grant()
+            .unwrap();
+        Settings {
+            nb3_enabled: true,
+            nb3_mode: n2p_cloud::LayersMode::Fine,
+            gemini_api_key: " AQ.test ".into(),
+            consent: Some(consent),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "cloud")]
     #[test]
-    fn progress_is_monotonic_across_stages() {
-        use n2p_pipeline::Progress;
-        let steps = [
+    fn nb3_applies_to_the_objects_variant_only() {
+        let settings = nb3_settings("nb3-objects");
+        let standard = convert_options(Variant::Standard, &settings, true).unwrap();
+        assert!(standard.cloud_layers.is_none());
+        let objects = convert_options(Variant::Objects, &settings, true).unwrap();
+        let layers = objects.cloud_layers.expect("物件版應帶 NB3 設定");
+        assert_eq!(layers.config.mode, n2p_cloud::LayersMode::Fine);
+        assert_eq!(layers.api_key, "AQ.test");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn nb3_without_consent_cannot_build_options() {
+        let settings = Settings {
+            consent: None,
+            ..nb3_settings("nb3-no-consent")
+        };
+        assert!(settings.cloud_blocker().is_some());
+        let error = convert_options(Variant::Objects, &settings, true).unwrap_err();
+        assert!(error.contains("同意"), "{error}");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn nb3_without_a_valid_key_is_reported() {
+        for key in ["", "a b"] {
+            let settings = Settings {
+                gemini_api_key: key.into(),
+                ..nb3_settings("nb3-bad-key")
+            };
+            let error = convert_options(Variant::Objects, &settings, true).unwrap_err();
+            assert!(error.contains("API Key"), "{key:?}：{error}");
+        }
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn nb3_off_never_sets_cloud_layers() {
+        let settings = Settings {
+            nb3_enabled: false,
+            ..nb3_settings("nb3-off")
+        };
+        for variant in [Variant::Standard, Variant::Objects] {
+            let options = convert_options(variant, &settings, true).unwrap();
+            assert!(options.cloud_layers.is_none());
+        }
+        assert_eq!(settings.cloud_blocker(), None);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn estimate_scales_with_pages() {
+        let ten = estimate_nb3(10);
+        assert_eq!((ten.minutes_low, ten.minutes_high), (6, 22));
+        let none = estimate_nb3(0);
+        assert_eq!((none.minutes_low, none.minutes_high), (0, 0));
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn only_objects_jobs_that_convert_count_toward_the_total() {
+        let a = PathBuf::from("/in/a.pdf");
+        let b = PathBuf::from("/in/b.pdf");
+        let job = |pdf: &PathBuf, variant| Job {
+            pdf: pdf.clone(),
+            out: output_path(pdf, None, variant),
+            variant,
+        };
+        let jobs = vec![
+            (job(&a, Variant::Standard), Plan::Convert),
+            (job(&a, Variant::Objects), Plan::Convert),
+            (job(&b, Variant::Standard), Plan::Convert),
+            (job(&b, Variant::Objects), Plan::SkipExists),
+        ];
+        let mut count =
+            |pdf: &Path| -> Result<usize, String> { Ok(if pdf == a.as_path() { 5 } else { 3 }) };
+        assert_eq!(nb3_page_total(&jobs, None, &mut count), Ok(5));
+        assert_eq!(nb3_page_total(&jobs, Some(&[1, 2, 9]), &mut count), Ok(2));
+        // 重複的頁碼只送一次
+        assert_eq!(nb3_page_total(&jobs, Some(&[2, 1, 2]), &mut count), Ok(2));
+        let mut broken = |_: &Path| -> Result<usize, String> { Err("壞掉".into()) };
+        assert_eq!(nb3_page_total(&jobs, None, &mut broken), Err("壞掉".into()));
+    }
+
+    /// 撤回同意後仍要能刪除已儲存的金鑰（同意說明與隱私權政策都這樣承諾）。
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn delete_key_is_offered_whenever_a_key_is_stored() {
+        let mut settings = Settings {
+            gemini_api_key: "AQ.saved".into(),
+            ..Settings::default()
+        };
+        assert!(!settings.nb3_enabled);
+        assert!(settings.offers_key_deletion());
+        settings.gemini_api_key = "  ".into();
+        assert!(!settings.offers_key_deletion());
+    }
+
+    /// 同意或確認畫面開著時拖入的檔案不加入：確認過的頁數不能在背後變多。
+    #[test]
+    fn dropped_files_wait_while_a_dialog_is_open() {
+        assert!(accepts_dropped_files(false, false));
+        assert!(!accepts_dropped_files(true, false));
+        assert!(!accepts_dropped_files(false, true));
+    }
+
+    fn layers(
+        page: usize,
+        total: usize,
+        state: n2p_pipeline::LayersState,
+    ) -> n2p_pipeline::Progress {
+        n2p_pipeline::Progress::Layers { page, total, state }
+    }
+
+    #[test]
+    fn job_progress_is_monotonic_with_and_without_nb3() {
+        use n2p_pipeline::{LayersState, Progress};
+        let steps = vec![
             Progress::Render { page: 0, total: 2 },
             Progress::Render { page: 1, total: 2 },
+        ];
+        let nb3_steps = [
+            layers(0, 2, LayersState::Uploading),
+            Progress::Heartbeat,
+            layers(1, 2, LayersState::Uploading),
+            layers(0, 2, LayersState::Waiting),
+            Progress::Heartbeat,
+            layers(0, 2, LayersState::Done),
+            layers(1, 2, LayersState::Fallback),
+        ];
+        let tail = [
             Progress::Layout,
             Progress::Build { page: 0, total: 2 },
             Progress::Build { page: 1, total: 2 },
             Progress::Save,
         ];
-        let fractions: Vec<f32> = steps.iter().map(|p| progress_fraction(*p).0).collect();
-        assert!(fractions.windows(2).all(|w| w[0] <= w[1]), "{fractions:?}");
-        assert!(fractions.iter().all(|f| (0.0..1.0).contains(f)));
+        for nb3 in [false, true] {
+            let mut all = steps.clone();
+            if nb3 {
+                all.extend(nb3_steps);
+            }
+            all.extend(tail);
+            let mut job = JobProgress::new(nb3);
+            let mut fractions = vec![job.fraction()];
+            for step in all {
+                job.apply(step);
+                fractions.push(job.fraction());
+            }
+            assert!(
+                fractions.windows(2).all(|w| w[0] <= w[1]),
+                "nb3={nb3} {fractions:?}"
+            );
+            assert!(
+                fractions.iter().all(|f| (0.0..1.0).contains(f)),
+                "{fractions:?}"
+            );
+        }
+
+        // 有 NB3：辨識文字在 0.63；組裝階段的文字改為「組裝投影片」
+        let mut job = JobProgress::new(true);
+        job.apply(Progress::Layout);
+        assert!((job.fraction() - 0.63).abs() < 1e-6);
+        job.apply(Progress::Build { page: 0, total: 2 });
+        assert_eq!(job.stage(), "組裝投影片 1/2");
+        let mut plain = JobProgress::new(false);
+        plain.apply(Progress::Build { page: 0, total: 2 });
+        assert_eq!(plain.stage(), "產生投影片 1/2");
     }
 
-    #[cfg(all(feature = "cloud", not(feature = "appstore")))]
     #[test]
-    fn cloud_settings_require_api_key_and_propagate_to_options() {
-        let missing = Settings {
-            cloud_refine: true,
-            ..Default::default()
-        };
-        assert!(missing.cloud_missing_key());
-        assert!(convert_options(Variant::Standard, &missing, true).is_err());
+    fn heartbeat_changes_nothing() {
+        use n2p_pipeline::{LayersState, Progress};
+        let mut job = JobProgress::new(true);
+        job.apply(layers(0, 3, LayersState::Done));
+        let (fraction, stage) = (job.fraction(), job.stage().to_owned());
+        job.apply(Progress::Heartbeat);
+        assert_eq!(job.fraction(), fraction);
+        assert_eq!(job.stage(), stage);
+        assert_eq!(job.board().map(LayersBoard::finished), Some(1));
+    }
 
-        let valid = Settings {
-            cloud_refine: true,
-            cloud_inpaint: true,
-            gemini_api_key: "AIzaTestKey123".into(),
-            gemini_model: "gemini-2.5-pro".into(),
+    #[test]
+    fn board_summarises_page_states() {
+        use n2p_pipeline::LayersState;
+        let mut job = JobProgress::new(true);
+        assert!(job.board().is_none());
+        for (page, state) in [
+            LayersState::Done,
+            LayersState::Cached,
+            LayersState::Waiting,
+            LayersState::Fallback,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            job.apply(layers(page, 4, state));
+        }
+        let board = job.board().unwrap();
+        assert_eq!(board.summary(), "完成 2、處理中 1、退回本機 1，共 4 頁");
+        assert_eq!(board.finished(), 3);
+        assert_eq!(board.page_lines()[2], "第 3 頁：Google 處理中");
+        assert_eq!(job.stage(), format!("雲端拆圖層：{}", board.summary()));
+        // 0.03 + 0.6 × 3/4
+        assert!((job.fraction() - 0.48).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn report_lines_cover_pages_fallbacks_and_the_disclosure() {
+        use n2p_cloud::LayersMode;
+        let summary = n2p_pipeline::Nb3Summary {
+            nb3_pages: vec![1, 2, 7],
+            fallbacks: vec![(3, "NoBackground：第一個圖層不是滿版圖片".into())],
+            cost_usd: 1.23456,
             ..Default::default()
         };
-        assert!(!valid.cloud_missing_key());
-        let opts = convert_options(Variant::Standard, &valid, true).unwrap();
-        let cfg = opts.cloud.expect("應帶入 CloudConfig");
-        assert_eq!(cfg.api_key, "AIzaTestKey123");
-        assert_eq!(cfg.text_model, "gemini-2.5-pro");
-        assert!(cfg.use_generative_inpaint);
+        let disclosure = "標準模式對分格漫畫拆得較粗：格內人物可能留在整格圖裡。";
+        let standard = nb3_report_lines(&summary, LayersMode::Standard);
+        assert_eq!(standard[0], "NB3 頁：1、2、7");
+        assert!(standard.contains(&"退回本機 p3：NoBackground：第一個圖層不是滿版圖片".to_owned()));
+        assert_eq!(standard.last().map(String::as_str), Some(disclosure));
+        assert!(!standard.iter().any(|l| l.contains("預掃")));
+
+        let fine_summary = n2p_pipeline::Nb3Summary {
+            prescan_input_tokens: 1200,
+            prescan_output_tokens: 300,
+            ..summary.clone()
+        };
+        let fine = nb3_report_lines(&fine_summary, LayersMode::Fine);
+        assert!(!fine.iter().any(|l| l == disclosure));
+        assert!(!fine.iter().any(|l| l.contains("預掃")));
+
+        let empty = nb3_report_lines(&n2p_pipeline::Nb3Summary::default(), LayersMode::Fine);
+        assert_eq!(empty[0], "沒有頁面使用 NB3");
     }
 }

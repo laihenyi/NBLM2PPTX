@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# 只有命令列程式啟用：使用者明確下了 `--cloud-*` 旗標，視同同意（`Consent::from_command_line_flag`）。
+cli = []
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
@@ -14,3 +18,6 @@ image.workspace = true
 n2p-core = { path = "../n2p-core" }
 n2p-vision = { path = "../n2p-vision" }
 n2p-image = { path = "../n2p-image" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"

@@ -15,7 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 thiserror.workspace = true
 n2p-build = { path = "../n2p-build" }
-n2p-cloud = { path = "../n2p-cloud" }
+n2p-cloud = { path = "../n2p-cloud", features = ["cli"] }
 n2p-core = { path = "../n2p-core" }
 n2p-image = { path = "../n2p-image" }
 n2p-layout = { path = "../n2p-layout" }

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 
 use n2p_pipeline::{ConvertOptions, ConvertReport, Progress};
 
@@ -70,6 +70,24 @@ pub fn spawn(
     });
 }
 
+/// 等工作執行緒回報 [`Event::Idle`]（關閉 App 前用）；逾時回傳 `false`。
+pub fn wait_for_idle(events: &Receiver<Event>, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match events.recv_timeout(left) {
+            Ok(Event::Idle) => return true,
+            Ok(_) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// 心跳只用來回報是否取消，不轉送給介面。
+fn forwarded(progress: Progress) -> bool {
+    progress != Progress::Heartbeat
+}
+
 fn run(
     job: &Job,
     options: &ConvertOptions,
@@ -80,7 +98,9 @@ fn run(
     let partial = partial_path(&job.out);
     let result =
         n2p_pipeline::convert_with_progress(&job.pdf, &partial, options, &mut |progress| {
-            report_progress(progress);
+            if forwarded(progress) {
+                report_progress(progress);
+            }
             !cancel.load(Ordering::Relaxed)
         });
     match result {
@@ -91,7 +111,7 @@ fn run(
                 Outcome::Failed(format!("無法寫入 {}：{error}", job.out.display()))
             }
         },
-        Err(n2p_pipeline::Error::Cancelled) => {
+        Err(error) if error.is_cancelled() => {
             let _ = std::fs::remove_file(&partial);
             Outcome::Cancelled
         }
@@ -119,4 +139,39 @@ pub fn fetch_models(events: Sender<Event>, wake: impl Fn() + Send + 'static) {
         let _ = events.send(Event::Fetched(result));
         wake();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 關閉 App 時：等到工作執行緒回報閒置（清掉暫存、終止 curl）才結束。
+    #[test]
+    fn waiting_for_idle_returns_once_the_worker_reports_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = tx.send(Event::Progress {
+                index: 0,
+                progress: Progress::Layout,
+            });
+            let _ = tx.send(Event::Idle);
+        });
+        assert!(wait_for_idle(&rx, std::time::Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn waiting_for_idle_gives_up_after_the_timeout() {
+        let (_tx, rx) = std::sync::mpsc::channel::<Event>();
+        let started = std::time::Instant::now();
+        assert!(!wait_for_idle(&rx, std::time::Duration::from_millis(200)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn heartbeats_are_not_forwarded() {
+        assert!(!forwarded(Progress::Heartbeat));
+        assert!(forwarded(Progress::Layout));
+        assert!(forwarded(Progress::Build { page: 0, total: 1 }));
+    }
 }

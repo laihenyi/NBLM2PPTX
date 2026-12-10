@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <filter id="shadow"><feDropShadow dx="1" dy="2" stdDeviation="3" flood-color="#112233" flood-opacity="0.5"/></filter>
+    <filter id="glow">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="4" result="blur"/>
+      <feFlood flood-color="#fdf4dc" flood-opacity="0.8" result="c"/>
+      <feComposite in="c" in2="blur" operator="in" result="soft"/>
+      <feMerge><feMergeNode in="soft"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency="0.04"/></filter>
+    <filter id="soft-shadow">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="10" result="b"/>
+      <feOffset in="b" dx="0" dy="5" result="o"/>
+      <feFlood flood-color="#2a1d12" flood-opacity="0.28" result="c"/>
+      <feComposite in="c" in2="o" operator="in" result="s"/>
+      <feMerge><feMergeNode in="s"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g id="a" transform="scale(2)"><rect x="0" y="0" width="10" height="10" fill="#ff0000" filter="url(#shadow)"/></g>
+  <g id="b"><rect x="20" y="0" width="10" height="10" fill="#00ff00" filter="url(#glow)"/></g>
+  <g id="c"><rect x="40" y="0" width="10" height="10" fill="#0000ff" filter="url(#grain)"/></g>
+  <g id="d" filter="url(#soft-shadow)"><rect x="60" y="0" width="10" height="10" fill="#ffffff" filter="url(#grain)"/></g>
+</svg>

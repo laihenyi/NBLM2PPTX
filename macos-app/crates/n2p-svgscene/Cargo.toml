@@ -1,0 +1,13 @@
+[package]
+name = "n2p-svgscene"
+description = "把 NB3 SVG_LAYERING 回傳的 SVG 解析成與 PPTX 無關的 Scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+quick-xml.workspace = true
+image.workspace = true
+n2p-core = { path = "../n2p-core" }

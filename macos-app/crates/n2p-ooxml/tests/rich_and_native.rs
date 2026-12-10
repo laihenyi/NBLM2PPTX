@@ -10,6 +10,46 @@ use n2p_ooxml::{
     Align, AutoShape, BulletSpec, Deck, GroupMember, GroupShape, Picture, Rect, RichItem,
     RichParagraph, TableCell, TableShape, TextBox, TextRun, emu_from_pt,
 };
+use n2p_ooxml::{Fill, GeomCmd, Geometry, GradStop, LineSpec, VectorShape};
+
+fn xml_of(el: Element) -> String {
+    let doc = n2p_ooxml::xml::Document {
+        declaration: None,
+        root: el,
+    };
+    String::from_utf8(n2p_ooxml::xml::to_bytes(&doc).unwrap()).unwrap()
+}
+
+#[test]
+fn text_box_rotation_writes_xfrm_rot() {
+    let mut tb = TextBox::new("T", "沿弧", Rect::ltrb(0.0, 0.0, 100.0, 20.0));
+    tb.rot_deg = 30.0;
+    let xml = xml_of(tb.build(5));
+    assert!(xml.contains(r#"<a:xfrm rot="1800000">"#), "{xml}");
+}
+
+#[test]
+fn zero_rotation_omits_rot() {
+    let tb = TextBox::new("T", "沿弧", Rect::ltrb(0.0, 0.0, 100.0, 20.0));
+    let xml = xml_of(tb.build(5));
+    assert!(!xml.contains("rot="), "{xml}");
+    assert!(!xml.contains("spc="), "字距 0 應省略：{xml}");
+}
+
+#[test]
+fn letter_spacing_writes_spc_on_plain_and_rich_runs() {
+    let mut plain = TextBox::new("T", "字距", Rect::ltrb(0.0, 0.0, 100.0, 20.0));
+    plain.letter_spacing_pt = 1.5;
+    assert!(xml_of(plain.build(5)).contains(r#"spc="150""#));
+    let mut rich = TextBox::new("T", "", Rect::ltrb(0.0, 0.0, 100.0, 20.0)).rich_paragraphs(vec![
+        RichParagraph {
+            items: vec![RichItem::Run(TextRun::new("字距"))],
+            ..Default::default()
+        },
+    ]);
+    rich.letter_spacing_pt = 1.5;
+    assert!(xml_of(rich.build(5)).contains(r#"spc="150""#));
+}
 
 fn blank_deck() -> Deck {
     let path =
@@ -445,4 +485,173 @@ fn table_shape_structure_and_tc_pr_ecma_order() {
         .elements("a:p")
         .count();
     assert_eq!(p_count, 2);
+}
+
+fn vector(name: &str, rect: Rect, geom: Geometry, fill: Fill) -> VectorShape {
+    VectorShape {
+        name: name.into(),
+        rect,
+        geom,
+        fill,
+        line: None,
+        effects: Vec::new(),
+        rot_deg: 0.0,
+    }
+}
+
+fn two_stops() -> Vec<GradStop> {
+    vec![
+        GradStop {
+            pos: 0.0,
+            rgb: [0xE0, 0x40, 0x40],
+            alpha: 1.0,
+        },
+        GradStop {
+            pos: 1.0,
+            rgb: [0x40, 0x40, 0xE0],
+            alpha: 0.6,
+        },
+    ]
+}
+
+fn vector_samples() -> Vec<VectorShape> {
+    let wave = Geometry::Custom {
+        w: emu_from_pt(200.0),
+        h: emu_from_pt(80.0),
+        cmds: vec![
+            GeomCmd::MoveTo(0, emu_from_pt(80.0)),
+            GeomCmd::CubicTo(
+                emu_from_pt(50.0),
+                0,
+                emu_from_pt(150.0),
+                emu_from_pt(80.0),
+                emu_from_pt(200.0),
+                0,
+            ),
+            GeomCmd::LineTo(emu_from_pt(200.0), emu_from_pt(80.0)),
+            GeomCmd::Close,
+        ],
+    };
+    let mut open_line = vector(
+        "NB3_l_path_open",
+        Rect::ltrb(400.0, 300.0, 600.0, 380.0),
+        Geometry::Custom {
+            w: 200,
+            h: 80,
+            cmds: vec![
+                GeomCmd::MoveTo(0, 80),
+                GeomCmd::LineTo(100, 0),
+                GeomCmd::LineTo(200, 80),
+            ],
+        },
+        Fill::None,
+    );
+    open_line.line = Some(LineSpec {
+        rgb: [0x20, 0x20, 0x20],
+        alpha: 0.8,
+        width_pt: 3.0,
+    });
+    let mut rotated = vector(
+        "NB3_l_rect_rot",
+        Rect::ltrb(650.0, 300.0, 800.0, 380.0),
+        Geometry::Preset {
+            prst: "roundRect".into(),
+            adj: Some(20000),
+        },
+        Fill::Solid {
+            rgb: [0x30, 0xA0, 0x60],
+            alpha: 1.0,
+        },
+    );
+    rotated.rot_deg = 15.0;
+    vec![
+        vector(
+            "NB3_l_rect_alpha",
+            Rect::ltrb(40.0, 40.0, 240.0, 140.0),
+            Geometry::Preset {
+                prst: "rect".into(),
+                adj: None,
+            },
+            Fill::Solid {
+                rgb: [0xF0, 0xA0, 0x20],
+                alpha: 0.5,
+            },
+        ),
+        vector(
+            "NB3_l_path_wave",
+            Rect::ltrb(280.0, 40.0, 480.0, 120.0),
+            wave,
+            Fill::Solid {
+                rgb: [0x20, 0x80, 0xC0],
+                alpha: 1.0,
+            },
+        ),
+        vector(
+            "NB3_l_rect_linear",
+            Rect::ltrb(520.0, 40.0, 720.0, 140.0),
+            Geometry::Preset {
+                prst: "rect".into(),
+                adj: None,
+            },
+            Fill::Linear {
+                stops: two_stops(),
+                angle_deg: 45.0,
+            },
+        ),
+        vector(
+            "NB3_l_ellipse_radial",
+            Rect::ltrb(40.0, 200.0, 240.0, 380.0),
+            Geometry::Preset {
+                prst: "ellipse".into(),
+                adj: None,
+            },
+            Fill::Radial {
+                stops: two_stops(),
+                center: (0.3, 0.3),
+            },
+        ),
+        open_line,
+        rotated,
+    ]
+}
+
+#[test]
+fn push_vector_shape_appends_shapes_with_sequential_ids() {
+    let mut deck = blank_deck();
+    let ids: Vec<u32> = vector_samples()
+        .iter()
+        .map(|s| deck.push_vector_shape(0, s).expect("push_vector_shape"))
+        .collect();
+    assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "{ids:?}");
+    let bytes = deck.to_bytes().expect("to_bytes");
+    let reopened = Deck::from_package(Package::from_bytes(&bytes).expect("重新開啟")).unwrap();
+    let mut slide = reopened.slide(0).expect("slide 0");
+    let tree = n2p_ooxml::slide::sp_tree_mut(&mut slide).expect("spTree");
+    let names: Vec<&str> = tree
+        .children
+        .iter()
+        .filter_map(|n| match n {
+            Node::Element(e) if e.name == "p:sp" => e
+                .child_el("p:nvSpPr")
+                .and_then(|nv| nv.child_el("p:cNvPr"))
+                .and_then(|c| c.attrs.iter().find(|(k, _)| k == "name"))
+                .map(|(_, v)| v.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names.len(), 6, "{names:?}");
+    assert_eq!(names[0], "NB3_l_rect_alpha");
+}
+
+/// 寫出含每種填色與幾何的範例檔，供 `cargo run -p xtask -- compat --file target/vector-sample.pptx` 檢查。
+#[test]
+#[ignore]
+fn write_vector_sample() {
+    let mut deck = blank_deck();
+    for s in vector_samples() {
+        deck.push_vector_shape(0, &s).unwrap();
+    }
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vector-sample.pptx");
+    deck.save(&out).unwrap();
+    println!("寫出 {}", out.display());
 }

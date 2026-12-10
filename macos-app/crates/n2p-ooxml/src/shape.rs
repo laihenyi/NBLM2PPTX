@@ -206,6 +206,10 @@ pub struct TextBox {
     pub vertical: bool,
     /// 富文本段落；非空時優先於 `text` / `newline`。
     pub rich_paragraphs: Vec<RichParagraph>,
+    /// 順時針旋轉角度（度），繞文字框中心。0 時不輸出 `rot`。
+    pub rot_deg: f64,
+    /// 字距（pt），寫入每個 run 的 `spc`。0 時不輸出。
+    pub letter_spacing_pt: f64,
 }
 
 impl Default for TextBox {
@@ -231,6 +235,8 @@ impl Default for TextBox {
             bold: false,
             vertical: false,
             rich_paragraphs: Vec::new(),
+            rot_deg: 0.0,
+            letter_spacing_pt: 0.0,
         }
     }
 }
@@ -373,18 +379,22 @@ impl TextBox {
 
         let tx_body = self.build_tx_body();
 
+        let mut xfrm = Element::new("a:xfrm");
+        let rot = ((self.rot_deg * 60_000.0).round() as i64).rem_euclid(21_600_000);
+        if rot != 0 {
+            xfrm = xfrm.attr("rot", rot.to_string());
+        }
         let mut sp_pr = Element::new("p:spPr").child(
-            Element::new("a:xfrm")
-                .child(
-                    Element::new("a:off")
-                        .attr("x", x.to_string())
-                        .attr("y", y.to_string()),
-                )
-                .child(
-                    Element::new("a:ext")
-                        .attr("cx", cx.to_string())
-                        .attr("cy", cy.to_string()),
-                ),
+            xfrm.child(
+                Element::new("a:off")
+                    .attr("x", x.to_string())
+                    .attr("y", y.to_string()),
+            )
+            .child(
+                Element::new("a:ext")
+                    .attr("cx", cx.to_string())
+                    .attr("cy", cy.to_string()),
+            ),
         );
         sp_pr = sp_pr.child(Element::new("a:prstGeom").attr("prst", "rect"));
         // 覆蓋式：填底色蓋住原稿文字；否則無填色
@@ -475,6 +485,7 @@ impl TextBox {
             r_pr.set_attr("i", "1");
         }
         r_pr.set_attr("dirty", "1");
+        self.set_spacing(&mut r_pr);
 
         // Strict ECMA-376 CT_TextCharacterProperties order:
         // solidFill -> highlight (optional) -> latin -> ea (optional)
@@ -518,6 +529,14 @@ impl TextBox {
         paragraph
     }
 
+    /// 字距寫成 `spc`（百分之一點）。
+    fn set_spacing(&self, r_pr: &mut Element) {
+        let spc = (self.letter_spacing_pt * 100.0).round() as i64;
+        if spc != 0 {
+            r_pr.set_attr("spc", spc.to_string());
+        }
+    }
+
     fn build_run(&self, text: &str) -> Element {
         let mut r_pr = Element::new("a:rPr")
             .attr("lang", self.lang.as_str())
@@ -526,6 +545,7 @@ impl TextBox {
         if self.bold {
             r_pr.set_attr("b", "1");
         }
+        self.set_spacing(&mut r_pr);
         let r_pr = r_pr
             .child(Element::new("a:solidFill").child({
                 let color = Element::new("a:srgbClr").attr(

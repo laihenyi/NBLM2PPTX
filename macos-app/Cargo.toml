@@ -10,6 +10,7 @@ members = [
     "crates/n2p-ooxml",
     "crates/n2p-pdf",
     "crates/n2p-pipeline",
+    "crates/n2p-svgscene",
     "xtask",
     "crates/n2p-vision",
     "crates/n2p-cli",
@@ -17,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.87"

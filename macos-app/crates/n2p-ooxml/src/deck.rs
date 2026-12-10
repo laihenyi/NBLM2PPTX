@@ -16,6 +16,7 @@ use crate::pres::{self, PRESENTATION_PART};
 use crate::shape::{AutoShape, TextBox};
 use crate::slide;
 use crate::table::TableShape;
+use crate::vector::VectorShape;
 use crate::xml::Document;
 
 /// 一份簡報。
@@ -166,6 +167,15 @@ impl Deck {
 
     /// 在該頁末端追加通用幾何形狀（最上層），回傳形狀 id。
     pub fn push_auto_shape(&mut self, index: usize, shape: &AutoShape) -> Result<u32> {
+        self.with_slide(index, |doc| {
+            let id = slide::next_shape_id(doc);
+            slide::append_shape(doc, shape.build(id))?;
+            Ok(id)
+        })
+    }
+
+    /// 在第 `index` 頁最上層加入向量形狀，回傳形狀 id。
+    pub fn push_vector_shape(&mut self, index: usize, shape: &VectorShape) -> Result<u32> {
         self.with_slide(index, |doc| {
             let id = slide::next_shape_id(doc);
             slide::append_shape(doc, shape.build(id))?;

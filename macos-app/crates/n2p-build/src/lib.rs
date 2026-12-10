@@ -24,6 +24,7 @@
 mod elements;
 pub mod fonts;
 pub mod fontsize;
+mod nb3;
 
 use n2p_core::{BBox, RgbImage};
 use n2p_image::{ContainerBg, ContainerKind, Mask, edge_diversity};
@@ -208,11 +209,37 @@ impl Default for BuildOptions {
     }
 }
 
+/// 一頁 NB3 場景的來源。組到這一頁時才呼叫 `load`，組完即釋放場景。
+pub trait SceneSource: Sync {
+    fn load(&self) -> std::result::Result<n2p_svgscene::Scene, String>;
+}
+
+/// 回傳複本（給測試與小型呼叫端）。
+impl SceneSource for n2p_svgscene::Scene {
+    fn load(&self) -> std::result::Result<n2p_svgscene::Scene, String> {
+        Ok(self.clone())
+    }
+}
+
 /// 一頁的輸入。
 pub struct PageInput<'a> {
     pub layout: &'a LayoutPage,
     /// 已去水印（或未去水印）的頁面影像，像素座標。
     pub image: &'a RgbImage,
+    /// NB3 圖層場景。有值時改用場景組頁，品質檢查不過或載入失敗再退回本機流程。
+    pub scene: Option<&'a dyn SceneSource>,
+}
+
+/// 這一頁用哪條流程產生。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PageSource {
+    /// 本機流程（Vision＋LaMa＋SAM）。
+    #[default]
+    Local,
+    /// NB3 圖層場景。
+    Nb3,
+    /// 有 NB3 場景但退回本機流程；內容是原因。
+    Nb3Fallback(String),
 }
 
 /// 單頁建置的統計，方便診斷「為什麼某頁沒有文字」。
@@ -221,6 +248,7 @@ pub struct PageReport {
     pub text_boxes: usize,
     pub skipped_text: usize,
     pub pictures: usize,
+    pub source: PageSource,
 }
 
 /// 整體建置結果。
@@ -310,16 +338,43 @@ pub fn build_deck_with_hooks(
         if index > 0 {
             merge::append_slide(&mut deck, &template, 0).map_err(Error::Ooxml)?;
         }
-        let page_report = build_page(
-            &mut deck,
-            index,
-            input,
-            &slide_size,
-            options,
-            east_asian.as_deref(),
-            &latin,
-            custom_inpaint.as_deref_mut(),
-        )?;
+        // 組到這一頁才載入場景，這一頁組完即釋放
+        let page_report = match input.scene.map(SceneSource::load) {
+            Some(Ok(scene)) => nb3::build_scene_page(
+                &mut deck,
+                index,
+                input,
+                &scene,
+                &slide_size,
+                options,
+                east_asian.as_deref(),
+                &latin,
+                custom_inpaint.as_deref_mut(),
+            )?,
+            Some(Err(reason)) => PageReport {
+                source: PageSource::Nb3Fallback(reason),
+                ..build_page(
+                    &mut deck,
+                    index,
+                    input,
+                    &slide_size,
+                    options,
+                    east_asian.as_deref(),
+                    &latin,
+                    custom_inpaint.as_deref_mut(),
+                )?
+            },
+            None => build_page(
+                &mut deck,
+                index,
+                input,
+                &slide_size,
+                options,
+                east_asian.as_deref(),
+                &latin,
+                custom_inpaint.as_deref_mut(),
+            )?,
+        };
         report.pages.push(page_report);
     }
 
@@ -1455,44 +1510,43 @@ struct EraseRegion {
     full_box_erase: bool,
 }
 
-fn prepare_background(
-    input: &PageInput<'_>,
+/// 整個行程共用的 LaMa 引擎（每頁重載 208 MiB 的模型會間歇性失敗）。
+/// `erase_mode` 不是 LaMa 時回傳 `None`；尚未載入時嘗試載入，失敗則內容為 `None`（改用插值）。
+pub(crate) fn lama_guard(
+    options: &BuildOptions,
+) -> Option<std::sync::MutexGuard<'static, Option<n2p_image::Lama>>> {
+    let mut guard = (options.erase_mode == EraseMode::Lama).then(|| {
+        n2p_image::lama::shared()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    });
+    if let Some(guard) = &mut guard
+        && guard.is_none()
+    {
+        // 第一次載入失敗或已被釋放（GUI 在工作之間會釋放）：重新載入
+        match n2p_image::Lama::load_default() {
+            Ok(engine) => **guard = Some(engine),
+            Err(error) => eprintln!(
+                "  ! LaMa 不可用（{error}），改用插值修補；可執行 `n2p models fetch` 下載"
+            ),
+        }
+    }
+    guard
+}
+
+/// 依 `erase_regions` 擦掉 `image` 上的文字（本機流程的去字），回傳已擦除的範圍（`image` 的尺寸）。
+///
+/// - `layout_width_pt`：版面寬（pt），`erase_regions` 的 `region` 以版面單位記錄。
+/// - `source_width`：產生筆畫遮罩時的影像寬；`image` 若已縮小，遮罩會換算過來。
+pub(crate) fn erase_text_regions(
+    image: &mut RgbImage,
+    layout_width_pt: f64,
+    source_width: u32,
     options: &BuildOptions,
     erase_regions: &[EraseRegion],
     custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
-) -> Result<(Vec<u8>, &'static str, Vec<ExtractedObject>)> {
-    let layout = input.layout;
-    let mut image = match options.background_resolution {
-        BackgroundResolution::FullImage => input.image.clone(),
-        BackgroundResolution::PageSize => resize_to(
-            input.image,
-            layout.size_pt.0.round().max(1.0) as u32,
-            layout.size_pt.1.round().max(1.0) as u32,
-        )?,
-    };
-
-    // 整個行程共用同一個引擎（每頁重載 208 MiB 的模型會間歇性失敗）。
-    let mut engine_guard = if options.erase_mode == EraseMode::Lama {
-        Some(
-            n2p_image::lama::shared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
-    } else {
-        None
-    };
-    if let Some(guard) = &mut engine_guard {
-        if guard.is_none() {
-            // 第一次載入失敗或已被釋放（GUI 在工作之間會釋放）：重新載入
-            match n2p_image::Lama::load_default() {
-                Ok(engine) => **guard = Some(engine),
-                Err(error) => eprintln!(
-                    "  ! LaMa 不可用（{error}），改用插值修補；可執行 `n2p models fetch` 下載"
-                ),
-            }
-        }
-    }
-
+    mut engine: Option<&mut n2p_image::Lama>,
+) -> Mask {
     // 已擦字／已重建卡片區域（以背景圖當下的尺寸記錄）。SAM 與平坦物件切圖會避開這些區域。
     let mut erased_text = Mask::new(image.width, image.height);
     // 頁面級複雜背景待修補遮罩：若啟用雲端生成式去字，整頁合併只呼叫一次 API。
@@ -1500,8 +1554,8 @@ fn prepare_background(
     let has_custom_inpaint = custom_inpaint.is_some();
 
     if options.erase_background_regions && options.text_mode == TextMode::Erase {
-        let image_scale = image.width as f64 / layout.size_pt.0;
-        let ratio = input.image.width as f64 / image.width as f64;
+        let image_scale = image.width as f64 / layout_width_pt;
+        let ratio = source_width as f64 / image.width as f64;
         for EraseRegion {
             region,
             mask,
@@ -1526,26 +1580,25 @@ fn prepare_background(
                 mark_bbox(&mut erased_text, pad_box);
                 if container_bg.mad < 8.0 {
                     n2p_image::inpaint_mask_color_guarded(
-                        &mut image,
+                        image,
                         &box_mask,
                         container_bg.outer_color,
                         36,
                     );
                 } else if has_custom_inpaint {
                     merge_scaled(&mut page_complex_mask, &box_mask);
-                } else if let Some(engine) = engine_guard.as_mut().and_then(|guard| guard.as_mut())
-                {
-                    if let Err(error) = engine.inpaint_mask(&mut image, &box_mask) {
+                } else if let Some(engine) = engine.as_deref_mut() {
+                    if let Err(error) = engine.inpaint_mask(image, &box_mask) {
                         eprintln!("  ! LaMa 容器修補失敗（{error}），改用插值");
                         n2p_image::inpaint_mask_in_place(
-                            &mut image,
+                            image,
                             &box_mask,
                             n2p_image::InpaintMethod::NearestNeighbour,
                         );
                     }
                 } else {
                     n2p_image::inpaint_mask_in_place(
-                        &mut image,
+                        image,
                         &box_mask,
                         n2p_image::InpaintMethod::NearestNeighbour,
                     );
@@ -1583,7 +1636,7 @@ fn prepare_background(
             match options.erase_mode {
                 EraseMode::Flat => {
                     mark_bbox(&mut erased_text, bbox);
-                    let (_, fill_color) = edge_diversity(&image, bbox, ERASE_TOLERANCE);
+                    let (_, fill_color) = edge_diversity(image, bbox, ERASE_TOLERANCE);
                     for y in bbox.top..bbox.bottom {
                         for x in bbox.left..bbox.right {
                             image.set_pixel(x as u32, y as u32, fill_color);
@@ -1593,7 +1646,7 @@ fn prepare_background(
                 EraseMode::Inpaint => {
                     mark_bbox(&mut erased_text, bbox);
                     n2p_image::inpaint_bbox_in_place(
-                        &mut image,
+                        image,
                         bbox,
                         n2p_image::InpaintMethod::BackgroundSmooth,
                     );
@@ -1611,7 +1664,7 @@ fn prepare_background(
                         let limit = expand_bbox(bbox, (expand_px as i64).min(16) + 2);
                         let mut expanded = n2p_image::dilate_color_bounded(
                             mask,
-                            &image,
+                            image,
                             limit,
                             expand_px,
                             erase_bg,
@@ -1622,7 +1675,7 @@ fn prepare_background(
                             merge_scaled(&mut expanded, hl);
                         }
                         merge_scaled(&mut erased_text, &expanded);
-                        n2p_image::inpaint_mask_color_guarded(&mut image, &expanded, erase_bg, 32);
+                        n2p_image::inpaint_mask_color_guarded(image, &expanded, erase_bg, 32);
                     } else {
                         // 複雜紋理背景（照片／木紋／漫畫）：保守受限膨脹 3..6 px 後交由雲端或 LaMa 修補。
                         if let Some(ref hl) = scaled_hl {
@@ -1632,13 +1685,13 @@ fn prepare_background(
                                 container_bg.color
                             };
                             merge_scaled(&mut erased_text, hl);
-                            n2p_image::inpaint_mask_color_guarded(&mut image, hl, hl_bg, 32);
+                            n2p_image::inpaint_mask_color_guarded(image, hl, hl_bg, 32);
                         }
                         let radius = expand_px.clamp(3, 6);
                         let limit = expand_bbox(bbox, radius as i64 + 2);
                         let expanded = n2p_image::dilate_color_bounded(
                             mask,
-                            &image,
+                            image,
                             limit,
                             radius,
                             container_bg.color,
@@ -1649,20 +1702,19 @@ fn prepare_background(
                         if has_custom_inpaint {
                             merge_scaled(&mut page_complex_mask, &expanded);
                         } else if options.erase_mode == EraseMode::Lama
-                            && let Some(engine) =
-                                engine_guard.as_mut().and_then(|guard| guard.as_mut())
+                            && let Some(engine) = engine.as_deref_mut()
                         {
-                            if let Err(error) = engine.inpaint_mask(&mut image, &expanded) {
+                            if let Err(error) = engine.inpaint_mask(image, &expanded) {
                                 eprintln!("  ! LaMa 修補失敗（{error}），改用插值");
                                 n2p_image::inpaint_mask_in_place(
-                                    &mut image,
+                                    image,
                                     &expanded,
                                     n2p_image::InpaintMethod::BackgroundSmooth,
                                 );
                             }
                         } else {
                             n2p_image::inpaint_mask_in_place(
-                                &mut image,
+                                image,
                                 &expanded,
                                 n2p_image::InpaintMethod::BackgroundSmooth,
                             );
@@ -1675,29 +1727,58 @@ fn prepare_background(
         // 若有頁面級複雜遮罩且設定了雲端生成式修補回呼，整頁一次執行；失敗則優雅回退本地修補。
         if !page_complex_mask.is_empty()
             && let Some(hook) = custom_inpaint
-            && let Err(error) = hook(&mut image, &page_complex_mask)
+            && let Err(error) = hook(image, &page_complex_mask)
         {
             eprintln!("  ! 自訂生成式修補失敗（{error}），改用本地修補");
             if options.erase_mode == EraseMode::Lama
-                && let Some(engine) = engine_guard.as_mut().and_then(|guard| guard.as_mut())
+                && let Some(engine) = engine
             {
-                if let Err(lama_err) = engine.inpaint_mask(&mut image, &page_complex_mask) {
+                if let Err(lama_err) = engine.inpaint_mask(image, &page_complex_mask) {
                     eprintln!("  ! LaMa 修補失敗（{lama_err}），改用插值");
                     n2p_image::inpaint_mask_in_place(
-                        &mut image,
+                        image,
                         &page_complex_mask,
                         n2p_image::InpaintMethod::BackgroundSmooth,
                     );
                 }
             } else {
                 n2p_image::inpaint_mask_in_place(
-                    &mut image,
+                    image,
                     &page_complex_mask,
                     n2p_image::InpaintMethod::BackgroundSmooth,
                 );
             }
         }
     }
+    erased_text
+}
+
+fn prepare_background(
+    input: &PageInput<'_>,
+    options: &BuildOptions,
+    erase_regions: &[EraseRegion],
+    custom_inpaint: Option<CustomInpaintHook<'_, '_>>,
+) -> Result<(Vec<u8>, &'static str, Vec<ExtractedObject>)> {
+    let layout = input.layout;
+    let mut image = match options.background_resolution {
+        BackgroundResolution::FullImage => input.image.clone(),
+        BackgroundResolution::PageSize => resize_to(
+            input.image,
+            layout.size_pt.0.round().max(1.0) as u32,
+            layout.size_pt.1.round().max(1.0) as u32,
+        )?,
+    };
+
+    let mut engine_guard = lama_guard(options);
+    let mut erased_text = erase_text_regions(
+        &mut image,
+        layout.size_pt.0,
+        input.image.width,
+        options,
+        erase_regions,
+        custom_inpaint,
+        engine_guard.as_mut().and_then(|guard| guard.as_mut()),
+    );
 
     let objects = if options.extract_objects
         && options.text_mode == TextMode::Erase
@@ -2200,6 +2281,7 @@ mod tests {
         let inputs = vec![PageInput {
             layout: &layout,
             image: &image,
+            scene: None,
         }];
         let options = BuildOptions {
             extract_objects: true,
@@ -2221,6 +2303,7 @@ mod tests {
         let inputs = vec![PageInput {
             layout: &layout,
             image: &image,
+            scene: None,
         }];
         let (_, report) = build_deck(&inputs, &BuildOptions::default()).unwrap();
         assert_eq!(report.pages[0].pictures, 0);
@@ -2234,10 +2317,12 @@ mod tests {
             PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             },
             PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             },
         ];
         let (deck, report) = build_deck(&inputs, &BuildOptions::default()).unwrap();
@@ -2280,6 +2365,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &BuildOptions::default(),
         )
@@ -2345,6 +2431,7 @@ mod tests {
                 &[PageInput {
                     layout: &layout,
                     image: &image,
+                    scene: None,
                 }],
                 &options,
             )
@@ -2470,6 +2557,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2539,6 +2627,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2604,6 +2693,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2670,6 +2760,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2732,6 +2823,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2775,6 +2867,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2812,6 +2905,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &BuildOptions::default(),
         )
@@ -2868,6 +2962,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &BuildOptions::default(),
         )
@@ -2930,6 +3025,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
         )
@@ -2988,6 +3084,7 @@ mod tests {
             &[PageInput {
                 layout: &layout,
                 image: &image,
+                scene: None,
             }],
             &options,
             &mut |_| true,

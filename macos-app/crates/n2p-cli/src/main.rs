@@ -51,6 +51,15 @@ enum ModelsAction {
     Status,
 }
 
+/// NB3 雲端拆圖層的細度。
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CloudLayersArg {
+    /// 通用指令
+    Standard,
+    /// 先以文字模型列出元素清單再逐一點名
+    Fine,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum TextModeArg {
     /// 擦除式（預設）：先從背景擦掉原稿文字筆畫，再疊上文字框
@@ -146,6 +155,10 @@ struct ConvertArgs {
     #[arg(long)]
     extract_objects: bool,
 
+    /// （開發用）NB3 圖層場景目錄：第 N 頁讀 `pN.svg`，需同時開 `--extract-objects`
+    #[arg(long, hide = true)]
+    nb3_svg_dir: Option<PathBuf>,
+
     /// 停用物件 SVG 向量化（改以純透明 PNG 內嵌）
     #[arg(long)]
     no_vectorize: bool,
@@ -162,12 +175,18 @@ struct ConvertArgs {
     #[arg(long)]
     cloud_inpaint: bool,
 
-    /// Gemini API key（未提供時自動讀取環境變數 `GEMINI_API_KEY` 或本機已儲存金鑰）
+    /// Gemini API key（不建議使用：金鑰會留在 shell 歷史與行程清單；`--cloud-layers` 不接受。
+    /// 未提供時讀取環境變數 `GEMINI_API_KEY` 或本機已儲存金鑰）
     #[arg(long, value_name = "KEY")]
     gemini_key: Option<String>,
 
-    /// Gemini 語意精修模型名稱
-    #[arg(long, value_name = "MODEL", default_value = "gemini-2.5-flash")]
+    /// 以 Gemini Nano Banana 3 把每頁拆成可編輯的圖層（需自備 API key、搭配 `--extract-objects`；
+    /// 按頁計費，回應在本機快取 7 天）
+    #[arg(long, value_name = "MODE")]
+    cloud_layers: Option<CloudLayersArg>,
+
+    /// Gemini 文字模型名稱（語意精修、精細拆圖層的元素清單預掃）
+    #[arg(long, value_name = "MODEL", default_value = n2p_cloud::DEFAULT_TEXT_MODEL)]
     gemini_model: String,
 
     /// 背景保留完整點陣化解析度（檔案較大但較清晰）
@@ -230,6 +249,37 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Models(args) => models(args),
     }
+}
+
+/// 金鑰來源依序：`--gemini-key`、環境變數 `GEMINI_API_KEY`、本機已儲存的金鑰。
+/// `for_layers`（`--cloud-layers`）不接受 `--gemini-key`；其他功能接受但會警告。
+fn resolve_key(
+    flag: Option<&str>,
+    env: Option<String>,
+    saved: impl FnOnce() -> Option<String>,
+    feature: &str,
+    for_layers: bool,
+) -> anyhow::Result<String> {
+    if let Some(key) = flag.map(str::trim).filter(|k| !k.is_empty()) {
+        if for_layers {
+            anyhow::bail!(
+                "`--cloud-layers` 不接受 `--gemini-key`：金鑰會留在 shell 歷史與行程清單。\
+                 請改用環境變數 GEMINI_API_KEY，或在 App 中存入金鑰。"
+            );
+        }
+        eprintln!(
+            "警告：`--gemini-key` 會讓金鑰留在 shell 歷史與行程清單，建議改用環境變數 GEMINI_API_KEY。"
+        );
+        return Ok(key.to_owned());
+    }
+    if let Some(key) = env.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        return Ok(key.to_owned());
+    }
+    saved().ok_or_else(|| {
+        anyhow::anyhow!(
+            "啟用 {feature} 需要金鑰：請設定環境變數 GEMINI_API_KEY，或在 App 中存入金鑰。"
+        )
+    })
 }
 
 fn models(args: ModelsArgs) -> anyhow::Result<()> {
@@ -302,30 +352,51 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
         }
     };
 
+    let gemini_key = |feature: &str, for_layers: bool| {
+        resolve_key(
+            args.gemini_key.as_deref(),
+            std::env::var("GEMINI_API_KEY").ok(),
+            n2p_cloud::load_saved_key,
+            feature,
+            for_layers,
+        )
+    };
+    let text_model = match args.gemini_model.trim() {
+        "" => n2p_cloud::DEFAULT_TEXT_MODEL.to_owned(),
+        model => model.to_owned(),
+    };
+
     let cloud = if args.cloud_refine || args.cloud_inpaint {
-        let key = args
-            .gemini_key
-            .clone()
-            .filter(|k| !k.trim().is_empty())
-            .or_else(|| {
-                std::env::var("GEMINI_API_KEY")
-                    .ok()
-                    .filter(|k| !k.trim().is_empty())
-            })
-            .or_else(n2p_cloud::load_saved_key)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "啟用 `--cloud-refine` / `--cloud-inpaint` 需要 `--gemini-key <KEY>` 或設定環境變數 `GEMINI_API_KEY`"
-                )
-            })?;
-        let mut cfg = n2p_cloud::CloudConfig::new(key);
-        if !args.gemini_model.trim().is_empty() {
-            cfg.text_model = args.gemini_model.trim().to_owned();
-        }
+        let mut cfg = n2p_cloud::CloudConfig::new(
+            gemini_key("`--cloud-refine` / `--cloud-inpaint`", false)?,
+            n2p_cloud::Consent::from_command_line_flag(),
+        );
+        cfg.text_model = text_model.clone();
         cfg.use_generative_inpaint = args.cloud_inpaint;
         Some(cfg)
     } else {
         None
+    };
+
+    let cloud_layers = match args.cloud_layers {
+        None => None,
+        Some(_) if !args.extract_objects => {
+            anyhow::bail!("`--cloud-layers` 需要同時使用 `--extract-objects`")
+        }
+        Some(mode) => Some(n2p_pipeline::CloudLayers {
+            // 使用者明確下了 `--cloud-layers`，視同同意把頁面影像送到 Google
+            config: n2p_cloud::LayersConfig::new(
+                match mode {
+                    CloudLayersArg::Standard => n2p_cloud::LayersMode::Standard,
+                    CloudLayersArg::Fine => n2p_cloud::LayersMode::Fine,
+                },
+                n2p_cloud::default_cache_dir()
+                    .ok_or_else(|| anyhow::anyhow!("找不到雲端快取資料夾（HOME 未設定）"))?,
+                n2p_cloud::Consent::from_command_line_flag(),
+            ),
+            api_key: gemini_key("`--cloud-layers`", true)?,
+            text_model: text_model.clone(),
+        }),
     };
 
     let options = ConvertOptions {
@@ -377,10 +448,22 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
             .transpose()?,
         work_dir: args.work_dir.clone(),
         cloud,
+        nb3_svg_dir: args.nb3_svg_dir.clone(),
+        cloud_layers,
     };
 
     println!("來源：{}", args.input.display());
-    let report = n2p_pipeline::convert(&args.input, &output, &options)?;
+    let report =
+        n2p_pipeline::convert_with_progress(&args.input, &output, &options, &mut |progress| {
+            if let n2p_pipeline::Progress::Layers { page, total, state } = progress {
+                println!(
+                    "  NB3 拆圖層 {}/{total}：{}",
+                    page + 1,
+                    layers_state_label(state)
+                );
+            }
+            true
+        })?;
 
     println!("輸出：{}", output.display());
     println!("  頁數        {}", report.pages);
@@ -390,7 +473,36 @@ fn convert(args: ConvertArgs) -> anyhow::Result<()> {
     println!("  圖片        {}", report.pictures);
     println!("  去水印頁數  {}", report.watermarks_removed);
     println!("  檔案大小    {} bytes", report.output_bytes);
+    if let Some(nb3) = &report.nb3 {
+        println!("  NB3 頁      {:?}", nb3.nb3_pages);
+        for (page, reason) in &nb3.fallbacks {
+            println!("  退回本機    p{page}：{reason}");
+        }
+        if options.cloud_layers.is_some() {
+            println!(
+                "  token       輸入 {}、影像 {}、其他 {}",
+                nb3.prompt_tokens, nb3.image_tokens, nb3.other_tokens
+            );
+            if nb3.prescan_input_tokens + nb3.prescan_output_tokens > 0 {
+                println!(
+                    "  預掃 token  輸入 {}、輸出 {}（{text_model}）",
+                    nb3.prescan_input_tokens, nb3.prescan_output_tokens
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+fn layers_state_label(state: n2p_pipeline::LayersState) -> &'static str {
+    use n2p_pipeline::LayersState;
+    match state {
+        LayersState::Uploading => "上傳",
+        LayersState::Waiting => "等待回應",
+        LayersState::Cached => "使用快取",
+        LayersState::Done => "完成",
+        LayersState::Fallback => "退回本機",
+    }
 }
 
 fn info(args: InfoArgs) -> anyhow::Result<()> {
@@ -486,4 +598,34 @@ fn vision_config(langs: &str) -> anyhow::Result<VisionConfig> {
         languages,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_refuse_the_key_flag() {
+        let error = resolve_key(Some("k"), None, || None, "`--cloud-layers`", true).unwrap_err();
+        assert!(error.to_string().contains("GEMINI_API_KEY"), "{error}");
+    }
+
+    #[test]
+    fn env_key_wins_over_saved_key() {
+        let key = resolve_key(
+            None,
+            Some("e".into()),
+            || panic!("有環境變數時不應讀取已存的金鑰"),
+            "`--cloud-layers`",
+            true,
+        )
+        .unwrap();
+        assert_eq!(key, "e");
+    }
+
+    #[test]
+    fn missing_key_message_does_not_recommend_the_flag() {
+        let error = resolve_key(None, None, || None, "`--cloud-refine`", false).unwrap_err();
+        assert!(!error.to_string().contains("--gemini-key"), "{error}");
+    }
 }

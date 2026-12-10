@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+pub mod b64;
+
 /// 緊密排列的 8-bit RGB 點陣圖。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbImage {

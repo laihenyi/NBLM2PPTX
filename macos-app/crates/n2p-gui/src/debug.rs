@@ -15,6 +15,8 @@
 //! | `N2P_GUI_CANCEL_AFTER` | 開始後幾秒按取消 |
 //! | `N2P_GUI_SCREENSHOT_DIR` | 每隔 `N2P_GUI_SCREENSHOT_EVERY` 秒（預設 5）截一張 PNG |
 //! | `N2P_GUI_WINDOW` | 視窗大小，例如 `960x600`（App Store 截圖用 16:10） |
+//! | `N2P_GUI_NB3` | `standard` 或 `fine`：有同意紀錄時直接勾選雲端模式並設定細度；沒有時開啟同意畫面 |
+//! | `N2P_GUI_KEY_ENV` | 設了就以環境變數 `GEMINI_API_KEY` 當本次的金鑰（不儲存） |
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -39,6 +41,12 @@ pub struct Preset {
     pub pages: Option<String>,
     pub overwrite: bool,
     pub advanced_open: bool,
+    /// `N2P_GUI_NB3` 指定的細度。
+    #[cfg(feature = "cloud")]
+    pub nb3: Option<n2p_cloud::LayersMode>,
+    /// `N2P_GUI_KEY_ENV`：本次金鑰改用 `GEMINI_API_KEY`。
+    #[cfg(feature = "cloud")]
+    pub key_from_env: bool,
 }
 
 #[derive(Default)]
@@ -77,6 +85,14 @@ impl DebugHooks {
             pages: var("N2P_GUI_PAGES"),
             overwrite: var("N2P_GUI_OVERWRITE").is_some(),
             advanced_open: var("N2P_GUI_ADVANCED").is_some(),
+            #[cfg(feature = "cloud")]
+            nb3: var("N2P_GUI_NB3").and_then(|v| match v.as_str() {
+                "standard" => Some(n2p_cloud::LayersMode::Standard),
+                "fine" => Some(n2p_cloud::LayersMode::Fine),
+                _ => None,
+            }),
+            #[cfg(feature = "cloud")]
+            key_from_env: var("N2P_GUI_KEY_ENV").is_some(),
         };
         Self {
             preset: Some(preset),

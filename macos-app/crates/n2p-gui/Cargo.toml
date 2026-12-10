@@ -8,11 +8,10 @@ rust-version.workspace = true
 
 [features]
 default = ["cloud"]
-# 選配 Gemini 雲端極致模式（僅非 App Store 建置會啟用 UI 與連線）
+# 選配雲端模式（Nano Banana 3 拆圖層；自備金鑰，須經同意閘門）
 cloud = ["dep:n2p-cloud", "n2p-pipeline/cloud"]
-# Mac App Store 版：App Sandbox 下輸出只能存到使用者在面板選的資料夾，
-# 並忽略所有 N2P_* 開發用環境變數，同時完全停用雲端極致模式 UI 與上傳。
-appstore = []
+# App Store 版：沙盒、只寫入面板選的資料夾、清除 N2P_* 覆寫；雲端模式須經同意閘門。
+appstore = ["cloud"]
 # 只給 package-macos-app.sh --sandbox-test：沙盒行為同 appstore，但保留 N2P_* 除錯掛鉤，
 # 讓沙盒版也能自動化實測。不可用於上傳的建置。
 sandbox-test = ["appstore"]
