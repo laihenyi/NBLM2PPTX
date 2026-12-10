@@ -7,7 +7,7 @@
 
 將 NotebookLM 產出的 PDF 轉換成**底圖、原生形狀／表格與可編輯文字分離**的 PPTX 簡報檔案。
 
-> 🆕 **v0.3.0 即將推出：Nano Banana 3 圖層模式**——由 Google Nano Banana 3 把每頁拆成圖層，投影片上的每個物件都變成可單獨編輯的 PowerPoint 元件：人物、圖示、卡片、文字都能各自移動、刪除或替換。選配功能，自備 Gemini API Key。[看功能說明 ↓](#nb3)
+> 🆕 **v0.3.0 新功能：Nano Banana 3 圖層模式**——由 Google Nano Banana 3 把每頁拆成圖層，投影片上的每個物件都變成可單獨編輯的 PowerPoint 元件：人物、圖示、卡片、文字都能各自移動、刪除或替換。選配功能，自備 Gemini API Key。獨立版可從 [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) 下載，Mac App Store 版審核中。[看功能說明 ↓](#nb3)
 
 > ✨ **更新 (2026-12-07)**: **NBLM2PPTX v0.2.0** 發布——全面升級富文本（多色、螢光筆、粗體、直排中文）、原生可編輯卡片與表格、1px 貼邊物件切出與 SVG 向量化，並正式新增 **Windows x64 原生離線版**。詳見下方說明。
 
@@ -17,9 +17,9 @@
 
 **NBLM2PPTX** 是在本機執行的原生桌面 App：預設不需要 API key，檔案不上傳。原始碼在 [`macos-app/`](macos-app/)。
 
-- **下載（v0.2.0）**：
-  - **macOS**：[Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) 或 [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-notarized.zip`，Developer ID 簽章並通過 Apple 公證）
-  - **Windows (x64)**：[GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0)（`NBLM2PPTX-windows-x64.zip`，內含圖形介面 `NBLM2PPTX.exe` 與命令列 `n2p.exe`）
+- **下載（v0.3.0）**：
+  - **macOS**：[Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643)（v0.3.0 審核中）或 [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest)（`NBLM2PPTX-notarized.zip`，Developer ID 簽章並通過 Apple 公證）
+  - **Windows (x64)**：[GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest)（`NBLM2PPTX-windows-x64.zip`，內含圖形介面 `NBLM2PPTX.exe` 與命令列 `n2p.exe`）
 - **離線 OCR**：macOS 使用內建 Apple Vision；Windows 使用內建 `Windows.Media.Ocr`（皆支援多欄閱讀順序與直排中文補辨識）
 - **富文本與排版**：保留多色文字、螢光筆標記色（`<a:highlight>`）、筆畫粗體偵測、項目符號縮排與段落對齊
 - **原生形狀與表格**：自動偵測框線卡片與格線表格，轉為 PowerPoint 原生圓角形狀與可編輯 `<a:tbl>` 表格
@@ -33,7 +33,7 @@
 建置、命令列用法與設計筆記見 [`macos-app/README.md`](macos-app/README.md)；第三方授權見 [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md)。
 
 <a id="nb3"></a>
-### 🆕 Nano Banana 3 圖層模式（v0.3.0 即將推出）
+### 🆕 Nano Banana 3 圖層模式（v0.3.0 新功能）
 
 本機流程能把文字乾淨分離，但插畫、分格漫畫、環形圖這類版面，物件常黏在背景裡。選配的 **Nano Banana 3 圖層模式**把每頁送到 Google 的 Nano Banana 3 模型（`gemini-nano-banana-3`，`SVG_LAYERING` 任務），拆成背景、物件圖層、文字與向量形狀；NBLM2PPTX 再把這些圖層重建成 **PowerPoint 原生元件，投影片上的每個物件都能單獨移動、刪除或替換**。
 
@@ -67,7 +67,7 @@
 - 速度：每次同時送 3 頁，每組 3 頁約需 1.5–5.5 分鐘。
 - 標準模式對分格漫畫拆得較粗：格內人物可能留在整格圖片裡。
 - **還不是每一頁都能走 NB3**：用三張公開範例投影片實測，只有上面的廚房頁走 NB3 完成。漫畫頁（Alpha-6）NB3 有拆出人物，但背景畫成純色方塊；網狀圖頁則被整頁重建成向量。這兩種情況目前都會自動退回本機流程。
-- 已在 macOS（Apple Silicon）實測。v0.3.0 在 App Store 上架前，可從原始碼建置試用（見 [`macos-app/README.md`](macos-app/README.md)）。
+- 已在 macOS（Apple Silicon）實測。Windows 版也包含這個模式（金鑰存於 `%APPDATA%\NBLM2PPTX\cloud.json`），但尚未在 Windows 實機測試。
 
 ### 前後比較（標準版）
 
@@ -77,6 +77,14 @@
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
 > 文字變成可編輯的文字框，插圖與背景乾淨分離，NotebookLM 浮水印自動移除（上圖為 v0.1.1 基準截圖；v0.2.0 起已進一步支援螢光筆標記、粗體、直排中文與原生卡片／表格）。
+
+### v0.3.0（2026-12-10）
+
+- **選配 Nano Banana 3 圖層模式**：把每頁拆成背景、物件、形狀與文字，投影片上的物件可以個別移動，詳見 [Nano Banana 3 圖層模式](#nb3)
+- **已知限制**：「標準」細度對分格漫畫拆得較粗；品質檢查未通過的頁面會自動改用本機流程
+- **macOS 版金鑰改存鑰匙圈**：舊版存在設定檔的金鑰會自動搬移
+- **GUI 精簡**：舊的語意校對與生成式背景修補改為僅指令列提供
+- **Windows 版**：包含同一套圖層模式，尚未在 Windows 實機測試
 
 ### v0.2.0（2026-12-07）
 

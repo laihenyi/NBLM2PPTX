@@ -7,7 +7,7 @@
 
 Convert NotebookLM exported PDFs into PowerPoint presentations with **separated backgrounds, native editable shapes/tables, and rich editable text layers**.
 
-> 🆕 **Coming in v0.3.0 — Nano Banana 3 layers mode**: Google's Nano Banana 3 splits every page into layers, and each object on the slide becomes its own editable PowerPoint element — move, delete or replace any character, icon, card or text box. Optional, with your own Gemini API key. [See what it does ↓](#nb3)
+> 🆕 **New in v0.3.0 — Nano Banana 3 layers mode**: Google's Nano Banana 3 splits every page into layers, and each object on the slide becomes its own editable PowerPoint element — move, delete or replace any character, icon, card or text box. Optional, with your own Gemini API key. Download it from [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest); the Mac App Store update is in review. [See what it does ↓](#nb3)
 
 > ✨ **Updated (2026-12-07)**: **NBLM2PPTX v0.2.0** — major quality overhaul with rich text (colors, highlights, bold, vertical CJK), native editable PowerPoint cards & tables, 1px object boundary snapping + SVG vectorization, and a new **Windows x64 native offline build**. See below for details.
 
@@ -17,15 +17,15 @@ Convert NotebookLM exported PDFs into PowerPoint presentations with **separated 
 
 **NBLM2PPTX** is a native desktop app that runs locally on your computer — no API key required by default, nothing uploaded. Source code: [`macos-app/`](macos-app/).
 
-- **Download (v0.2.0)**:
-  - **macOS**: [Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) or [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-notarized.zip`, signed with Developer ID and notarized by Apple)
-  - **Windows (x64)**: [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-windows-x64.zip`, includes `NBLM2PPTX.exe` GUI and `n2p.exe` CLI)
+- **Download (v0.3.0)**:
+  - **macOS**: [Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) (v0.3.0 in review) or [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) (`NBLM2PPTX-notarized.zip`, signed with Developer ID and notarized by Apple)
+  - **Windows (x64)**: [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) (`NBLM2PPTX-windows-x64.zip`, includes `NBLM2PPTX.exe` GUI and `n2p.exe` CLI)
 - **On-device OCR**: Apple Vision on macOS; built-in `Windows.Media.Ocr` on Windows (both support multi-column ordering and vertical CJK fallback)
 - **Rich text fidelity**: preserves multi-color spans, highlight colors (`<a:highlight>`), stroke-thickness bold detection, bullet indentation, and alignment
 - **Native shapes & tables**: automatically detects bordered cards and grid tables and exports native PowerPoint rounded shapes and editable `<a:tbl>` tables
 - **Text & watermark removal**: stroke-level erasure with smooth flat-background reconstruction and local LaMa inpainting for textured scenes (CoreML GPU acceleration on macOS)
 - **Object extraction & vectorization**: combines connected components with MobileSAM box prompts and full-resolution 1px boundary snapping; flat vector icons embed both scalable SVG and compatible PNG
-- **🆕 Nano Banana 3 layers mode (optional, BYOK, coming in v0.3.0)**: every object on the slide becomes its own editable element — see [Nano Banana 3 layers mode](#nb3) below. Everything else stays 100% offline; the older semantic refinement and generative background inpainting are now command-line only
+- **🆕 Nano Banana 3 layers mode (optional, BYOK, new in v0.3.0)**: every object on the slide becomes its own editable element — see [Nano Banana 3 layers mode](#nb3) below. Everything else stays 100% offline; the older semantic refinement and generative background inpainting are now command-line only
 - **Requirements**:
   - macOS: Apple Silicon; macOS 12+ for GPU acceleration; models (~253 MB) download once on first launch
   - Windows: Windows 10 (1803+) / Windows 11 (64-bit) with system OCR language pack installed; models (~253 MB) download once to `%LOCALAPPDATA%\n2p`
@@ -33,7 +33,7 @@ Convert NotebookLM exported PDFs into PowerPoint presentations with **separated 
 Build instructions, CLI usage and design notes: [`macos-app/README.md`](macos-app/README.md). Third-party licenses: [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md).
 
 <a id="nb3"></a>
-### 🆕 Nano Banana 3 layers mode (coming in v0.3.0)
+### 🆕 Nano Banana 3 layers mode (new in v0.3.0)
 
 The local pipeline separates text cleanly, but in illustrations, comic panels and ring charts the objects often stay stuck to the background. The optional **Nano Banana 3 layers mode** sends each page to Google's Nano Banana 3 model (`gemini-nano-banana-3`, `SVG_LAYERING` task), which splits it into a background, object layers, text and vector shapes. NBLM2PPTX then rebuilds those layers as **native PowerPoint elements, so every object on the slide can be moved, deleted or replaced on its own**.
 
@@ -67,7 +67,7 @@ Before you use it:
 - Speed: pages are sent 3 at a time, and each group of 3 takes about 1.5–5.5 minutes.
 - Standard mode splits comic panels coarsely: a character inside a panel may stay part of the panel picture.
 - **Not every page goes through NB3 yet**: in a test on three public sample slides, only the kitchen slide above did. On the comic slide (Alpha-6), Nano Banana 3 did separate the characters but drew the background as a flat color; on a network-diagram slide it rebuilt the whole page as vectors. Both cases currently fall back to the local pipeline automatically.
-- Tested on macOS (Apple Silicon). Until v0.3.0 is on the App Store, you can try it by building from source (see [`macos-app/README.md`](macos-app/README.md)).
+- Tested on macOS (Apple Silicon). The Windows build includes it too (the key is stored in `%APPDATA%\NBLM2PPTX\cloud.json`), but it has not been tested on Windows hardware yet.
 
 ### Before / After (standard version)
 
@@ -77,6 +77,14 @@ Before you use it:
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
 > Text becomes editable text boxes, artwork stays intact, and the NotebookLM watermark is removed (preview rendered from v0.1.1; v0.2.0 adds highlights, bold detection, vertical CJK, and native cards/tables).
+
+### v0.3.0 (2026-12-10)
+
+- **Optional Nano Banana 3 layers mode**: splits each page into a background, objects, shapes and text, so every object on the slide can be moved on its own — see [Nano Banana 3 layers mode](#nb3)
+- **Known limitation**: Standard mode splits comic panels coarsely; pages that fail the quality checks fall back to the local pipeline automatically
+- **The macOS app keeps the Gemini API key in the Keychain**: a key saved by an earlier version moves there automatically
+- **Simpler GUI**: the older semantic refinement and generative background inpainting are now command-line only
+- **Windows**: includes the same layers mode, not yet tested on Windows hardware
 
 ### v0.2.0 (2026-12-07)
 

@@ -91,9 +91,11 @@ printf '%s\n' \
   "   - 若出現「Windows 尚未安裝任何 OCR 語言套件」，請至：" \
   "     設定 → 時間與語言 → 語言與地區 → 新增「中文（繁體，台灣）」或「English (United States)」。" \
   "" \
-  "4. 選配雲端極致模式（BYOK）" \
-  "   預設完全離線。如需對複雜圖文做 Gemini 語意校對或背景修補，" \
-  '   可在「進階設定」展開「雲端極致模式」填入自己的 Gemini API Key（存於 %APPDATA%\NBLM2PPTX\cloud.json）。' \
+  "4. 選配 Nano Banana 3 圖層模式（BYOK）" \
+  "   預設完全離線。選「物件版（實驗性）」並在「進階設定」勾選「用 Nano Banana 3 拆解圖層」，" \
+  "   同意資料傳送說明並填入自己的 Gemini API Key 後，才會把頁面影像送到 Google Gemini API 拆成可個別編輯的圖層。" \
+  '   金鑰存於 %APPDATA%\NBLM2PPTX\cloud.json。此模式尚未在 Windows 實機測試。' \
+  "   舊的語意校對與背景修補只保留在命令列（n2p.exe convert --help）。" \
   "" \
   "Source & docs: https://github.com/laihenyi/NBLM2PPTX" \
   > "$BUNDLE_DIR/README-Windows.txt"

@@ -7,7 +7,7 @@
 
 Convierte PDFs exportados de NotebookLM en presentaciones PPTX con **fondos limpios, formas/tablas nativas editables y capas de texto enriquecido**.
 
-> 🆕 **Llega en v0.3.0: modo de capas Nano Banana 3** — Nano Banana 3 de Google divide cada página en capas, y cada objeto de la diapositiva se convierte en un elemento de PowerPoint editable por separado: mueve, borra o reemplaza cualquier personaje, icono, tarjeta o cuadro de texto. Opcional, con tu propia clave API de Gemini. [Ver qué hace ↓](#nb3)
+> 🆕 **Nuevo en v0.3.0: modo de capas Nano Banana 3** — Nano Banana 3 de Google divide cada página en capas, y cada objeto de la diapositiva se convierte en un elemento de PowerPoint editable por separado: mueve, borra o reemplaza cualquier personaje, icono, tarjeta o cuadro de texto. Opcional, con tu propia clave API de Gemini. Descárgalo desde [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest); la actualización de la Mac App Store está en revisión. [Ver qué hace ↓](#nb3)
 
 > ✨ **Actualización (2026-12-07)**: **NBLM2PPTX v0.2.0** — texto enriquecido (colores, resaltado, negrita, CJK vertical), tarjetas y tablas nativas de PowerPoint, extracción de objetos con ajuste de borde de 1px + SVG vectorial, y nueva **versión nativa para Windows x64**.
 
@@ -17,19 +17,19 @@ Convierte PDFs exportados de NotebookLM en presentaciones PPTX con **fondos limp
 
 **NBLM2PPTX** se ejecuta de forma local en tu equipo: sin clave de API por defecto y sin subir archivos. Código fuente: [`macos-app/`](macos-app/).
 
-- **Descarga (v0.2.0)**:
-  - **macOS**: [Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) o [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-notarized.zip`, firmada y notarizada por Apple)
-  - **Windows (x64)**: [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/tag/v0.2.0) (`NBLM2PPTX-windows-x64.zip`, con GUI `NBLM2PPTX.exe` y CLI `n2p.exe`)
+- **Descarga (v0.3.0)**:
+  - **macOS**: [Mac App Store](https://apps.apple.com/app/nblm2pptx/id6825578643) (v0.3.0 en revisión) o [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) (`NBLM2PPTX-notarized.zip`, firmada y notarizada por Apple)
+  - **Windows (x64)**: [GitHub Releases](https://github.com/laihenyi/NBLM2PPTX/releases/latest) (`NBLM2PPTX-windows-x64.zip`, con GUI `NBLM2PPTX.exe` y CLI `n2p.exe`)
 - **OCR local**: Apple Vision en macOS y `Windows.Media.Ocr` en Windows
 - **Texto enriquecido, tarjetas y tablas nativas**: conserva colores, resaltados, negrita, viñetas y texto vertical, y convierte tarjetas con borde y tablas en formas/tablas nativas de PowerPoint
 - **Extracción de objetos de precisión**: propuestas de primer plano + MobileSAM + ajuste de 1px, con incrustación dual SVG + PNG para iconos planos
-- **🆕 Modo de capas Nano Banana 3 (opcional, BYOK, llega en v0.3.0)**: cada objeto de la diapositiva se convierte en un elemento editable por separado; consulta [Modo de capas Nano Banana 3](#nb3) más abajo. Todo lo demás sigue siendo 100% sin conexión; el refinamiento semántico y el relleno generativo del fondo anteriores quedan solo en la línea de comandos
+- **🆕 Modo de capas Nano Banana 3 (opcional, BYOK, nuevo en v0.3.0)**: cada objeto de la diapositiva se convierte en un elemento editable por separado; consulta [Modo de capas Nano Banana 3](#nb3) más abajo. Todo lo demás sigue siendo 100% sin conexión; el refinamiento semántico y el relleno generativo del fondo anteriores quedan solo en la línea de comandos
 - **Requisitos**: macOS 12+ (Apple Silicon) o Windows 10 (1803+) / Windows 11 (64 bits); los modelos locales (~253 MB) se descargan en el primer inicio
 
 Compilación y uso por CLI: [`macos-app/README.md`](macos-app/README.md). Licencias de terceros: [`macos-app/THIRD-PARTY.md`](macos-app/THIRD-PARTY.md).
 
 <a id="nb3"></a>
-### 🆕 Modo de capas Nano Banana 3 (llega en v0.3.0)
+### 🆕 Modo de capas Nano Banana 3 (nuevo en v0.3.0)
 
 El proceso local separa bien el texto, pero en ilustraciones, viñetas de cómic y gráficos circulares los objetos suelen quedarse pegados al fondo. El **modo de capas Nano Banana 3**, opcional, envía cada página al modelo Nano Banana 3 de Google (`gemini-nano-banana-3`, tarea `SVG_LAYERING`), que la divide en fondo, capas de objetos, texto y formas vectoriales. NBLM2PPTX reconstruye esas capas como **elementos nativos de PowerPoint, de modo que cada objeto de la diapositiva se puede mover, borrar o reemplazar por separado**.
 
@@ -63,7 +63,7 @@ Antes de usarlo:
 - Velocidad: las páginas se envían de 3 en 3 y cada grupo de 3 tarda unos 1,5–5,5 minutos.
 - El modo Estándar divide las viñetas de cómic de forma más tosca: un personaje dentro de una viñeta puede quedarse en la imagen de la viñeta.
 - **Aún no todas las páginas pasan por NB3**: en una prueba con tres diapositivas de muestra públicas, solo lo hizo la de la cocina. En la diapositiva de cómic (Alpha-6), Nano Banana 3 sí separó los personajes, pero dibujó el fondo como un color plano; en una diapositiva con un diagrama de red reconstruyó toda la página como vectores. En ambos casos la página vuelve automáticamente al proceso local.
-- Probado en macOS (Apple Silicon). Hasta que v0.3.0 llegue a la App Store, puedes probarlo compilando desde el código fuente (consulta [`macos-app/README.md`](macos-app/README.md)).
+- Probado en macOS (Apple Silicon). La versión para Windows también lo incluye (la clave se guarda en `%APPDATA%\NBLM2PPTX\cloud.json`), pero aún no se ha probado en un equipo con Windows.
 
 ### Antes y después (versión estándar)
 
@@ -73,6 +73,14 @@ Antes de usarlo:
 | <img src="assets/demo-v1.1-original.jpg" width="400"> | <img src="assets/demo-native-v0.1.1-kitchen.jpg" width="400"> |
 
 > El texto se vuelve editable y se elimina la marca de agua de NotebookLM (vista previa de v0.1.1; v0.2.0 añade resaltados, negrita, CJK vertical y tarjetas/tablas nativas).
+
+### v0.3.0 (2026-12-10)
+
+- **Modo de capas Nano Banana 3 opcional**: divide cada página en fondo, objetos, formas y texto, para que cada objeto de la diapositiva se pueda mover por separado; consulta [Modo de capas Nano Banana 3](#nb3)
+- **Limitación conocida**: el modo estándar divide las viñetas de cómic de forma gruesa; las páginas que no superan los controles de calidad vuelven automáticamente al proceso local
+- **La app de macOS guarda la clave API de Gemini en el Llavero**: una clave guardada por una versión anterior se traslada allí automáticamente
+- **Interfaz más simple**: el refinamiento semántico y el relleno generativo del fondo anteriores quedan solo en la línea de comandos
+- **Windows**: incluye el mismo modo de capas, aún sin probar en un equipo con Windows
 
 ### v0.2.0 (2026-12-07)
 

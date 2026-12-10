@@ -1,7 +1,7 @@
 name: Rust
 
 # 桌面版（macos-app/）的自動檢查。
-# macOS：格式、clippy（一般版與 App Store 版）、不含雲端功能的建置、完整測試。
+# macOS：格式、clippy（一般版與 App Store 版）、不含雲端功能的建置、完整測試、公證腳本離線測試。
 # Windows：編譯檢查，對應本機的 cargo xwin check。
 # App Store 上架腳本（fastlane/）只在本機，不在這裡跑。
 on:
@@ -64,6 +64,9 @@ jobs:
 
       - name: 測試
         run: cargo test --release --workspace
+
+      - name: 公證腳本離線測試
+        run: bash scripts/tests/notarize-macos-test.sh
 
   windows:
     name: check (Windows)
